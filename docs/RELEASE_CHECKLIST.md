@@ -17,4 +17,6 @@ scanner against both the candidate diff and complete Git history. Confirm that
 the README's documented links and commands exist in a fresh clone.
 
 Publication remains a human decision. Do not change repository visibility or
-push a release as part of this checklist.
+push a release as part of this checklist. Before publishing, set the README
+clone command and the optional package repository/issue URLs to the newly
+created release repository; never point them at the private-history source.
