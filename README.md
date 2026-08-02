@@ -24,8 +24,7 @@ without adding any key.
 ## Quick start
 
 ~~~bash
-# Copy this release repository's HTTPS or SSH URL from GitHub's Code menu.
-git clone <repository-url> ojw-swarm
+git clone https://github.com/LowryDaniel/ojw-swarm-community.git ojw-swarm
 cd ojw-swarm
 bash scripts/bootstrap.sh
 source .venv/bin/activate

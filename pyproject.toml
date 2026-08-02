@@ -18,6 +18,11 @@ dependencies = [
     "certifi>=2024.0.0",
 ]
 
+[project.urls]
+Homepage = "https://github.com/LowryDaniel/ojw-swarm-community"
+Repository = "https://github.com/LowryDaniel/ojw-swarm-community"
+Issues = "https://github.com/LowryDaniel/ojw-swarm-community/issues"
+
 [project.optional-dependencies]
 dev = [
     "pytest>=7.0",
