@@ -539,6 +539,7 @@ def test_macos_full_project_profile_blocks_host_reads_and_writes(tmp_path) -> No
         check=False,
         capture_output=True,
         text=True,
+        cwd=allowed,
         timeout=10,
     )
 
