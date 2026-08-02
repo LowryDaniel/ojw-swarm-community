@@ -1,0 +1,95 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ojw.local/schemas/task-packet.schema.json",
+  "title": "OJW v3 task packet",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["protocol_version", "goal", "criteria", "constraints", "context_refs", "required_capabilities", "operation", "topology", "parallelism", "subtasks", "metadata"],
+  "properties": {
+    "protocol_version": {"const": 3},
+    "goal": {"type": "string", "minLength": 1, "maxLength": 20000},
+    "criteria": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "description", "required"],
+        "properties": {
+          "id": {"type": "string", "minLength": 1, "maxLength": 80},
+          "description": {"type": "string", "minLength": 1, "maxLength": 500},
+          "required": {"type": "boolean"}
+        }
+      }
+    },
+    "constraints": {"type": "array", "items": {"type": "string", "maxLength": 1000}},
+    "context_refs": {"type": "array", "items": {"type": "string", "maxLength": 1000}},
+    "required_capabilities": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "enum": [
+          "bounded_project_read",
+          "proposal_staging",
+          "registered_project_verifier",
+          "external_web_read",
+          "sqlite_query",
+          "shell_execution"
+        ]
+      }
+    },
+    "operation": {"enum": ["auto", "read", "propose-write"]},
+    "topology": {"enum": ["sequential", "parallel_section", "parallel_alternatives", "hybrid"]},
+    "parallelism": {"type": "integer", "minimum": 1, "maximum": 4},
+    "subtasks": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "goal", "depends_on", "criteria_ids", "output_contract"],
+        "properties": {
+          "id": {"type": "string", "minLength": 1, "maxLength": 80},
+          "goal": {"type": "string", "minLength": 1, "maxLength": 1000},
+          "depends_on": {"type": "array", "items": {"type": "string", "maxLength": 80}},
+          "criteria_ids": {
+            "type": "array",
+            "minItems": 1,
+            "uniqueItems": true,
+            "items": {"type": "string", "minLength": 1, "maxLength": 80}
+          },
+          "output_contract": {"type": "string", "maxLength": 500}
+        }
+      }
+    },
+    "metadata": {
+      "type": "object",
+      "required": ["worker_loop_mode"],
+      "properties": {
+        "worker_loop_mode": {
+          "enum": ["single_action", "investigative"]
+        },
+        "investigative_reason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1000
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "worker_loop_mode": {"const": "investigative"}
+            }
+          },
+          "then": {
+            "required": ["investigative_reason"]
+          }
+        }
+      ]
+    }
+  },
+  "allOf": [
+    {"if": {"properties": {"topology": {"const": "sequential"}}}, "then": {"properties": {"parallelism": {"const": 1}}}},
+    {"if": {"properties": {"topology": {"enum": ["parallel_section", "parallel_alternatives", "hybrid"]}}}, "then": {"properties": {"parallelism": {"minimum": 2}}}}
+  ]
+}

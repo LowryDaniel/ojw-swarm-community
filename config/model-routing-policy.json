@@ -1,0 +1,200 @@
+{
+  "schema_version": "2.0",
+  "active_profile": "codex",
+  "cache": {
+    "ttl_seconds": 900,
+    "max_stale_seconds": 86400,
+    "max_pages": 4,
+    "request_timeout_seconds": 10
+  },
+  "effort_order": ["low", "medium", "high", "xhigh", "max", "ultra"],
+  "routing_defaults": {
+    "light": {"model": "gpt-5.6-luna", "effort": "low"},
+    "standard": {"model": "gpt-5.6-terra", "effort": "medium"},
+    "deep": {"model": "gpt-5.6-sol", "effort": "high"},
+    "high_risk": {"model": "gpt-5.6-sol", "effort": "xhigh"},
+    "serial_fallback": {"model": "gpt-5.6-sol", "effort": "max"},
+    "orchestrator": {"model": "gpt-5.6-sol", "effort": "ultra"},
+    "exhausted_fallback": {"model": "gpt-5.6-sol", "effort": "ultra"}
+  },
+  "ultra": {"highest_reasoning_effort": true, "independent_of_topology": true},
+  "fallback_catalog": [
+    {
+      "id": "gpt-5.6-luna",
+      "default_reasoning_effort": "low",
+      "supported_reasoning_efforts": ["low", "medium", "high", "xhigh", "max"],
+      "hidden": false,
+      "is_default": false
+    },
+    {
+      "id": "gpt-5.6-terra",
+      "default_reasoning_effort": "medium",
+      "supported_reasoning_efforts": ["low", "medium", "high", "xhigh", "max", "ultra"],
+      "hidden": false,
+      "is_default": false
+    },
+    {
+      "id": "gpt-5.6-sol",
+      "default_reasoning_effort": "high",
+      "supported_reasoning_efforts": ["low", "medium", "high", "xhigh", "max", "ultra"],
+      "hidden": false,
+      "is_default": true
+    }
+  ],
+  "orchestration": {
+    "minimum_parallelism": 2,
+    "default_non_direct_parallelism": 1,
+    "default_research_parallelism": 3,
+    "max_parallelism": 4,
+    "judge_each_parallel_branch": true,
+    "max_plans": 3,
+    "max_cohorts_per_plan": 4,
+    "no_progress_replan_after": 3,
+    "max_total_cohorts": 12,
+    "same_route_infrastructure_retries": 1
+  },
+  "profiles": {
+    "codex": {
+      "description": "Original Codex/GPT-5.6 routing. Byte-identical to the pre-profile hardcoded tables.",
+      "controller": "codex",
+      "catalog_source": "codex_appserver",
+      "worker_backend": "appserver",
+      "effort_order": ["low", "medium", "high", "xhigh", "max", "ultra"],
+      "max_subordinate_effort": "ultra",
+      "routes": {
+        "direct_reply": {"model": "gpt-5.6-luna", "effort": "low"},
+        "research": {"model": "gpt-5.6-terra", "effort": "medium"},
+        "small_fix": {"model": "gpt-5.6-terra", "effort": "low"},
+        "implementation": {"model": "gpt-5.6-terra", "effort": "medium"},
+        "architecture": {"model": "gpt-5.6-sol", "effort": "high"},
+        "debugging": {"model": "gpt-5.6-sol", "effort": "high"},
+        "security": {"model": "gpt-5.6-sol", "effort": "xhigh"}
+      },
+      "roles": {
+        "router": {"model": "gpt-5.6-luna", "effort": "low"},
+        "classifier": {"model": "gpt-5.6-luna", "effort": "low"},
+        "primary_judge": {"model": "gpt-5.6-terra", "effort": "medium"},
+        "deep_judge": {"model": "gpt-5.6-sol", "effort": "high"},
+        "high_stakes_judge": {"model": "gpt-5.6-sol", "effort": "xhigh"},
+        "final_judge": {"model": "gpt-5.6-sol", "effort": "max"},
+        "serial_fallback": {"model": "gpt-5.6-sol", "effort": "max"},
+        "orchestrator": {"model": "gpt-5.6-sol", "effort": "ultra"},
+        "evidence_correction": {"model": "gpt-5.6-terra", "effort": "medium"}
+      },
+      "jury": [
+        {"model": "gpt-5.6-terra", "effort": "medium"},
+        {"model": "gpt-5.6-sol", "effort": "max"},
+        {"model": "gpt-5.6-terra", "effort": "ultra"}
+      ],
+      "alternative_branch_models": [
+        {"model": "gpt-5.6-terra", "effort": "medium"},
+        {"model": "gpt-5.6-sol", "effort": "high"},
+        {"model": "gpt-5.6-terra", "effort": "high"},
+        {"model": "gpt-5.6-sol", "effort": "xhigh"}
+      ],
+      "escalation_ladder": [
+        {"from": {"model": "gpt-5.6-luna", "effort": "low"}, "to": {"model": "gpt-5.6-terra", "effort": "medium"}},
+        {"from": {"model": "gpt-5.6-terra", "effort": "low"}, "to": {"model": "gpt-5.6-terra", "effort": "medium"}},
+        {"from": {"model": "gpt-5.6-terra", "effort": "medium"}, "to": {"model": "gpt-5.6-sol", "effort": "high"}},
+        {"from": {"model": "gpt-5.6-sol", "effort": "high"}, "to": {"model": "gpt-5.6-sol", "effort": "xhigh"}},
+        {"from": {"model": "gpt-5.6-sol", "effort": "xhigh"}, "to": {"model": "gpt-5.6-sol", "effort": "max"}},
+        {"from": {"model": "gpt-5.6-sol", "effort": "max"}, "to": {"model": "gpt-5.6-sol", "effort": "ultra"}}
+      ],
+      "catalog": [
+        {
+          "id": "gpt-5.6-luna",
+          "default_reasoning_effort": "low",
+          "supported_reasoning_efforts": ["low", "medium", "high", "xhigh", "max"],
+          "hidden": false,
+          "is_default": false
+        },
+        {
+          "id": "gpt-5.6-terra",
+          "default_reasoning_effort": "medium",
+          "supported_reasoning_efforts": ["low", "medium", "high", "xhigh", "max", "ultra"],
+          "hidden": false,
+          "is_default": false
+        },
+        {
+          "id": "gpt-5.6-sol",
+          "default_reasoning_effort": "high",
+          "supported_reasoning_efforts": ["low", "medium", "high", "xhigh", "max", "ultra"],
+          "hidden": false,
+          "is_default": true
+        }
+      ]
+    },
+    "claude": {
+      "description": "Claude Code CLI routing using current documented aliases. The installed CLI resolves the aliases for the signed-in account.",
+      "controller": "claude",
+      "catalog_source": "declared",
+      "worker_backend": "claude_cli",
+      "effort_order": ["low", "medium", "high", "xhigh", "max", "ultra"],
+      "max_subordinate_effort": "max",
+      "effort_aliases": {"ultra": "max"},
+      "routes": {
+        "direct_reply": {"model": "default", "effort": "low"},
+        "research": {"model": "sonnet", "effort": "medium"},
+        "small_fix": {"model": "sonnet", "effort": "low"},
+        "implementation": {"model": "sonnet", "effort": "medium"},
+        "architecture": {"model": "opus", "effort": "high"},
+        "debugging": {"model": "opus", "effort": "high"},
+        "security": {"model": "opus", "effort": "xhigh"}
+      },
+      "roles": {
+        "router": {"model": "default", "effort": "low"},
+        "classifier": {"model": "default", "effort": "low"},
+        "primary_judge": {"model": "sonnet", "effort": "high"},
+        "deep_judge": {"model": "opus", "effort": "high"},
+        "high_stakes_judge": {"model": "opus", "effort": "xhigh"},
+        "final_judge": {"model": "opus", "effort": "max"},
+        "serial_fallback": {"model": "opus", "effort": "max"},
+        "orchestrator": {"model": "opus", "effort": "ultra"},
+        "evidence_correction": {"model": "sonnet", "effort": "medium"}
+      },
+      "jury": [
+        {"model": "sonnet", "effort": "high"},
+        {"model": "opus", "effort": "max"},
+        {"model": "sonnet", "effort": "max"}
+      ],
+      "alternative_branch_models": [
+        {"model": "sonnet", "effort": "medium"},
+        {"model": "opus", "effort": "high"},
+        {"model": "sonnet", "effort": "high"},
+        {"model": "default", "effort": "medium"}
+      ],
+      "escalation_ladder": [
+        {"from": {"model": "default", "effort": "low"}, "to": {"model": "sonnet", "effort": "medium"}},
+        {"from": {"model": "default", "effort": "medium"}, "to": {"model": "sonnet", "effort": "medium"}},
+        {"from": {"model": "sonnet", "effort": "low"}, "to": {"model": "sonnet", "effort": "medium"}},
+        {"from": {"model": "sonnet", "effort": "medium"}, "to": {"model": "sonnet", "effort": "high"}},
+        {"from": {"model": "sonnet", "effort": "high"}, "to": {"model": "opus", "effort": "high"}},
+        {"from": {"model": "opus", "effort": "high"}, "to": {"model": "opus", "effort": "xhigh"}},
+        {"from": {"model": "opus", "effort": "xhigh"}, "to": {"model": "opus", "effort": "max"}}
+      ],
+      "catalog": [
+        {
+          "id": "default",
+          "default_reasoning_effort": "low",
+          "supported_reasoning_efforts": ["low", "medium", "high", "xhigh", "max"],
+          "hidden": false,
+          "is_default": true
+        },
+        {
+          "id": "sonnet",
+          "default_reasoning_effort": "medium",
+          "supported_reasoning_efforts": ["low", "medium", "high", "xhigh", "max"],
+          "hidden": false,
+          "is_default": false
+        },
+        {
+          "id": "opus",
+          "default_reasoning_effort": "high",
+          "supported_reasoning_efforts": ["low", "medium", "high", "xhigh", "max"],
+          "hidden": false,
+          "is_default": false
+        }
+      ]
+    }
+  }
+}

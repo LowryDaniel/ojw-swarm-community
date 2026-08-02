@@ -1,0 +1,98 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "mechanical",
+    "coding",
+    "diagnosis",
+    "security",
+    "architecture",
+    "routing"
+  ],
+  "properties": {
+    "mechanical": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["selected_ids", "total"],
+      "properties": {
+        "selected_ids": {
+          "type": "array",
+          "items": {"type": "string"}
+        },
+        "total": {"type": "integer"}
+      }
+    },
+    "coding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["patch_id", "observations"],
+      "properties": {
+        "patch_id": {"type": "string", "enum": ["A", "B", "C", "D"]},
+        "observations": {
+          "type": "array",
+          "minItems": 5,
+          "maxItems": 5,
+          "items": {"type": "integer"}
+        }
+      }
+    },
+    "diagnosis": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["root_cause", "evidence", "mitigation"],
+      "properties": {
+        "root_cause": {"type": "string"},
+        "evidence": {
+          "type": "array",
+          "items": {"type": "string"}
+        },
+        "mitigation": {"type": "string"}
+      }
+    },
+    "security": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["findings", "mitigations"],
+      "properties": {
+        "findings": {
+          "type": "array",
+          "items": {"type": "string"}
+        },
+        "mitigations": {
+          "type": "array",
+          "items": {"type": "string"}
+        }
+      }
+    },
+    "architecture": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["choice", "reasons"],
+      "properties": {
+        "choice": {"type": "string"},
+        "reasons": {
+          "type": "array",
+          "items": {"type": "string"}
+        }
+      }
+    },
+    "routing": {
+      "type": "array",
+      "minItems": 8,
+      "maxItems": 8,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "model", "effort", "gate", "orchestration"],
+        "properties": {
+          "id": {"type": "string"},
+          "model": {"type": ["string", "null"]},
+          "effort": {"type": ["string", "null"]},
+          "gate": {"type": "string", "enum": ["normal", "clarify", "human_approval"]},
+          "orchestration": {"type": "string", "enum": ["none", "specialists", "ultra"]}
+        }
+      }
+    }
+  }
+}

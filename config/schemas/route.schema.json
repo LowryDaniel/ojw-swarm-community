@@ -1,0 +1,45 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ojw.local/schemas/route.schema.json",
+  "title": "OJW provider-neutral route",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "task_kind",
+    "model",
+    "effort",
+    "parallelism",
+    "permission_scope",
+    "allowed_now",
+    "future_gate",
+    "verifier",
+    "rationale"
+  ],
+  "properties": {
+    "task_kind": {
+      "type": "string",
+      "enum": [
+        "direct_reply",
+        "research",
+        "small_fix",
+        "implementation",
+        "architecture",
+        "debugging",
+        "security",
+        "parallel"
+      ]
+    },
+    "model": {"type": "string", "minLength": 1},
+    "effort": {"enum": ["low", "medium", "high", "xhigh", "max", "ultra"]},
+    "parallelism": {"type": "integer", "minimum": 1, "maximum": 4},
+    "topology": {"enum": ["sequential", "parallel_section", "parallel_alternatives", "hybrid"]},
+    "permission_scope": {
+      "type": "string",
+      "enum": ["read_only", "workspace_write"]
+    },
+    "allowed_now": {"type": "boolean"},
+    "future_gate": {"type": "string", "enum": ["none", "parent_controller"]},
+    "verifier": {"type": "string", "minLength": 1},
+    "rationale": {"type": "string", "minLength": 1}
+  }
+}

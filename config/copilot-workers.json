@@ -1,0 +1,62 @@
+{
+  "_controller_note": "Disabled by default. Enable only after independently verifying account access, current billing limits, and the matching trusted controller in config/providers.json.",
+  "access_ends_at": "1970-01-01T00:00:00+00:00",
+  "additional_usage_budget_usd": 0,
+  "billing_fallback": "never",
+  "billing_guard_valid_until": "1970-01-01T00:00:00+00:00",
+  "billing_guard_verified_at": "1970-01-01T00:00:00+00:00",
+  "controller": "codex",
+  "enabled": false,
+  "fallback_provider": "codex",
+  "max_invocations_per_task": 1,
+  "maximum_ai_credits_per_task": 300,
+  "minimum_ai_credits_per_task": 30,
+  "model_unit_costs": {
+    "claude-opus-4.8": 15,
+    "claude-opus-4.8-fast": 30,
+    "gemini-3.1-pro-preview": 1,
+    "gpt-5.6-sol": 0
+  },
+  "provider_identity": "github_copilot",
+  "routes": {
+    "architecture": {
+      "effort": "high",
+      "model": "claude-opus-4.8",
+      "model_call_allowance": 8
+    },
+    "debugging": {
+      "effort": "max",
+      "model": "gpt-5.6-sol",
+      "model_call_allowance": 8
+    },
+    "implementation": {
+      "effort": "high",
+      "model": "gpt-5.6-sol",
+      "model_call_allowance": 8
+    },
+    "parallel": {
+      "effort": "high",
+      "model": "gemini-3.1-pro-preview",
+      "model_call_allowance": 8
+    },
+    "research": {
+      "effort": "high",
+      "model": "gemini-3.1-pro-preview",
+      "model_call_allowance": 8
+    },
+    "security": {
+      "effort": "max",
+      "model": "claude-opus-4.8-fast",
+      "model_call_allowance": 8
+    },
+    "small_fix": {
+      "effort": "high",
+      "model": "gpt-5.6-sol",
+      "model_call_allowance": 4
+    }
+  },
+  "routing_policy": "frontier_first",
+  "schema_version": 3,
+  "stop_usage_when_budget_reached": true,
+  "tool_compatibility": "full_project"
+}

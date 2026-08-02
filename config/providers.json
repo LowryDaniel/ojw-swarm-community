@@ -1,0 +1,268 @@
+{
+  "controller": "codex",
+  "trust_tiers": {
+    "advisory": 10,
+    "execution": 20,
+    "control": 30
+  },
+  "role_policy": {
+    "controller": {"min_trust_tier": "control", "gateway_eligible": false},
+    "router": {"min_trust_tier": "control", "gateway_eligible": false},
+    "worker": {"min_trust_tier": "execution", "gateway_eligible": false},
+    "researcher": {"min_trust_tier": "advisory", "gateway_eligible": true},
+    "reviewer": {"min_trust_tier": "advisory", "gateway_eligible": true},
+    "draft_worker": {"min_trust_tier": "advisory", "gateway_eligible": true},
+    "verifier": {"min_trust_tier": "control", "gateway_eligible": false},
+    "judge": {"min_trust_tier": "control", "gateway_eligible": false},
+    "jury": {"min_trust_tier": "control", "gateway_eligible": false},
+    "classifier": {"min_trust_tier": "control", "gateway_eligible": false}
+  },
+  "external_routing": {
+    "enabled": true,
+    "fallback_attempts": 1,
+    "hard_free_only": true,
+    "max_output_tokens": 1200,
+    "max_packet_chars": 16000,
+    "reserve_ratio": 0.1,
+    "strength_profile_max_age_days": 30,
+    "substantial_task_kinds": [
+      "research",
+      "implementation",
+      "architecture",
+      "debugging",
+      "security",
+      "parallel"
+    ]
+  },
+  "seat_policy": {
+    "driver": {
+      "role": "controller",
+      "selection_order": ["reasoning", "benchmark", "cost", "context"],
+      "cost_preference": ["subscription", "metered", "free", "unverified"]
+    },
+    "worker": {
+      "role": "worker",
+      "selection_order": ["reasoning", "cost", "benchmark", "context"],
+      "cost_preference": ["subscription", "metered", "free", "unverified"]
+    },
+    "judge": {
+      "role": "judge",
+      "distinct_from": "worker",
+      "selection_order": ["reasoning", "cost", "benchmark", "context"],
+      "cost_preference": ["subscription", "metered", "free", "unverified"]
+    },
+    "fanout": {
+      "role": "researcher",
+      "require_gateway_eligible": true,
+      "selection_order": ["cost", "reasoning", "benchmark", "context"],
+      "cost_preference": ["free", "subscription", "metered", "unverified"]
+    }
+  },
+  "providers": {
+    "claude": {
+      "adapter": "claude_cli",
+      "allowed_roles": ["controller", "router", "worker", "researcher", "reviewer", "draft_worker", "verifier", "judge", "jury", "classifier"],
+      "auth": "claude_account",
+      "billing_fallback": "never",
+      "capability_profile": {"reasoning_class": "frontier", "cost_class": "subscription", "tool_use": true},
+      "enabled": true,
+      "gateway_eligible": false,
+      "trust_tier": "control",
+      "mutating_subordinate": true
+    },
+    "codex": {
+      "adapter": "appserver_dynamic_tools",
+      "allowed_roles": ["controller", "router", "worker", "researcher", "reviewer", "draft_worker", "verifier", "judge", "jury", "classifier"],
+      "auth": "codex_account",
+      "billing_fallback": "never",
+      "capability_profile": {"reasoning_class": "frontier", "cost_class": "subscription", "tool_use": true},
+      "enabled": true,
+      "gateway_eligible": false,
+      "trust_tier": "control",
+      "mutating_subordinate": true
+    },
+    "copilot": {
+      "adapter": "copilot_cli",
+      "allowed_roles": ["worker"],
+      "auth": "github_copilot_account",
+      "billing_fallback": "never",
+      "capability_profile": {"reasoning_class": "general", "cost_class": "subscription", "tool_use": true},
+      "enabled": false,
+      "gateway_eligible": false,
+      "trust_tier": "execution"
+    },
+    "groq": {
+      "adapter": "openai_chat_completions",
+      "allowed_hosts": ["api.groq.com"],
+      "allowed_roles": ["researcher", "reviewer", "draft_worker"],
+      "auth": "api_key",
+      "billing_fallback": "never",
+      "capability_profile": {"reasoning_class": "general", "cost_class": "free", "tool_use": false},
+      "credential": {"env_var": "GROQ_API_KEY", "keychain_service": "ojw-swarm/GROQ_API_KEY"},
+      "enabled": true,
+      "endpoint": "https://api.groq.com/openai/v1/chat/completions",
+      "gateway_eligible": true,
+      "output_token_field": "max_tokens",
+      "rate_limit_headers": {"rpd": "x-ratelimit-limit-requests", "tpm": "x-ratelimit-limit-tokens"},
+      "rate_limit_reset_headers": ["retry-after", "x-ratelimit-reset-requests", "x-ratelimit-reset-tokens"],
+      "reasoning_effort_rules": [
+        {"model_contains": "gpt-oss", "value": "low"},
+        {"model_contains": "qwen", "value": "none"}
+      ],
+      "trust_tier": "advisory",
+      "free_tier_attestation": {
+        "basis": "per_user_attestation_required",
+        "verified_at": "1970-01-01",
+        "valid_days": 30
+      },
+      "onboarding": {
+        "signup_url": "https://console.groq.com/authenticate"
+      },
+      "models": [
+        {
+          "capabilities": ["simple", "research", "code", "adversarial", "novel"],
+          "id": "openai/gpt-oss-120b",
+          "limits": {"rpd": 1000, "rpm": 30, "tpd": 200000, "tpm": 8000}
+        },
+        {
+          "capabilities": ["simple", "code", "adversarial"],
+          "id": "openai/gpt-oss-20b",
+          "limits": {"rpd": 1000, "rpm": 30, "tpd": 200000, "tpm": 8000}
+        },
+        {
+          "capabilities": ["simple", "research", "code", "novel"],
+          "id": "qwen/qwen3.6-27b",
+          "limits": {"rpd": 1000, "rpm": 30, "tpd": 200000, "tpm": 8000}
+        }
+      ]
+    },
+    "cerebras": {
+      "adapter": "openai_chat_completions",
+      "allowed_hosts": ["api.cerebras.ai"],
+      "allowed_roles": ["researcher", "reviewer", "draft_worker"],
+      "auth": "api_key",
+      "billing_fallback": "never",
+      "capability_profile": {"reasoning_class": "general", "cost_class": "free", "tool_use": false},
+      "credential": {"env_var": "CEREBRAS_API_KEY", "keychain_service": "ojw-swarm/CEREBRAS_API_KEY"},
+      "enabled": true,
+      "endpoint": "https://api.cerebras.ai/v1/chat/completions",
+      "gateway_eligible": true,
+      "output_token_field": "max_completion_tokens",
+      "rate_limit_headers": {"rpd": "x-ratelimit-limit-requests-day", "tpm": "x-ratelimit-limit-tokens-minute"},
+      "rate_limit_reset_headers": ["retry-after", "x-ratelimit-reset-requests-day", "x-ratelimit-reset-tokens-minute"],
+      "reasoning_effort_rules": [
+        {"model_contains": "gpt-oss", "value": "low"},
+        {"model_contains": "glm", "value": "none"}
+      ],
+      "trust_tier": "advisory",
+      "free_tier_attestation": {
+        "basis": "per_user_attestation_required",
+        "verified_at": "1970-01-01",
+        "valid_days": 30
+      },
+      "onboarding": {
+        "signup_url": "https://cloud.cerebras.ai/"
+      },
+      "models": [
+        {
+          "capabilities": ["simple", "research", "code", "adversarial", "novel"],
+          "id": "gpt-oss-120b",
+          "limits": {"rpm": 5, "tpd": 1000000, "tpm": 30000}
+        },
+        {
+          "capabilities": ["research", "code", "adversarial", "novel"],
+          "id": "zai-glm-4.7",
+          "limits": {"rpm": 5, "tpd": 1000000, "tpm": 30000}
+        }
+      ]
+    },
+    "sambanova": {
+      "adapter": "openai_chat_completions",
+      "allowed_hosts": ["api.sambanova.ai"],
+      "allowed_roles": ["researcher", "reviewer", "draft_worker"],
+      "auth": "api_key",
+      "billing_fallback": "never",
+      "capability_profile": {"reasoning_class": "general", "cost_class": "free", "tool_use": false},
+      "credential": {"env_var": "SAMBANOVA_API_KEY", "keychain_service": "ojw-swarm/SAMBANOVA_API_KEY"},
+      "enabled": true,
+      "endpoint": "https://api.sambanova.ai/v1/chat/completions",
+      "gateway_eligible": true,
+      "output_token_field": "max_tokens",
+      "rate_limit_headers": {"rpm": "x-ratelimit-limit-requests", "rpd": "x-ratelimit-limit-requests-day"},
+      "rate_limit_reset_headers": ["retry-after", "x-ratelimit-reset-requests-day"],
+      "reasoning_effort_rules": [{"model_contains": "gpt-oss", "value": "low"}],
+      "trust_tier": "advisory",
+      "free_tier_attestation": {
+        "basis": "per_user_attestation_required",
+        "verified_at": "1970-01-01",
+        "valid_days": 30
+      },
+      "onboarding": {
+        "signup_url": "https://cloud.sambanova.ai/plans"
+      },
+      "models": [
+        {
+          "capabilities": ["research", "code", "adversarial", "novel"],
+          "id": "DeepSeek-V3.1",
+          "limits": {"rpd": 20, "rpm": 20, "tpd": 200000}
+        },
+        {
+          "capabilities": ["simple", "research", "adversarial"],
+          "id": "Meta-Llama-3.3-70B-Instruct",
+          "limits": {"rpd": 20, "rpm": 20, "tpd": 200000}
+        },
+        {
+          "capabilities": ["simple", "research", "code", "adversarial", "novel"],
+          "id": "gpt-oss-120b",
+          "limits": {"rpd": 20, "rpm": 20, "tpd": 200000}
+        }
+      ]
+    },
+    "openrouter": {
+      "adapter": "openai_chat_completions",
+      "allowed_hosts": ["openrouter.ai"],
+      "allowed_roles": ["researcher", "reviewer", "draft_worker"],
+      "auth": "api_key",
+      "billing_fallback": "never",
+      "capability_profile": {"reasoning_class": "general", "cost_class": "free", "tool_use": false},
+      "credential": {"env_var": "OPENROUTER_API_KEY", "keychain_service": "ojw-swarm/OPENROUTER_API_KEY"},
+      "enabled": true,
+      "endpoint": "https://openrouter.ai/api/v1/chat/completions",
+      "gateway_eligible": true,
+      "output_token_field": "max_tokens",
+      "rate_limit_headers": {},
+      "rate_limit_reset_headers": ["retry-after"],
+      "reasoning_effort_rules": [],
+      "trust_tier": "advisory",
+      "free_tier_attestation": {
+        "basis": "per_user_attestation_required",
+        "verified_at": "1970-01-01",
+        "valid_days": 30
+      },
+      "onboarding": {
+        "signup_url": "https://openrouter.ai/sign-up"
+      },
+      "model_discovery": {
+        "cache_seconds": 21600,
+        "endpoint": "https://openrouter.ai/api/v1/models",
+        "items_key": "data",
+        "model_id_field": "id",
+        "model_id_suffix": ":free",
+        "model_template": {
+          "capabilities": ["simple", "research", "code", "adversarial", "novel"],
+          "limits": {"rpm": 20, "rpd": 50}
+        },
+        "pricing_field": "pricing",
+        "zero_pricing_fields": ["prompt", "completion", "request"]
+      },
+      "models": [
+        {
+          "capabilities": ["simple", "research", "code", "adversarial", "novel"],
+          "id": "openrouter/free",
+          "limits": {"rpd": 50, "rpm": 20}
+        }
+      ]
+    }
+  },
+  "schema_version": 3
+}

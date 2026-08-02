@@ -1,0 +1,39 @@
+{
+  "schema_version": 1,
+  "providers": {
+    "openai": {
+      "environment_names": ["OPENAI_API_KEY"],
+      "provider": {
+        "adapter": "openai_chat_completions",
+        "allowed_roles": ["researcher"],
+        "auth": "api_key",
+        "billing_fallback": "never",
+        "capability_profile": {"reasoning_class": "unverified", "cost_class": "unverified", "tool_use": false},
+        "credential": {"env_var": "OPENAI_API_KEY"},
+        "discovery_state": "credential_present_unverified",
+        "enabled": false,
+        "endpoint": "https://api.openai.com/v1/chat/completions",
+        "gateway_eligible": false,
+        "probe_endpoint": "https://api.openai.com/v1/models",
+        "trust_tier": "advisory"
+      }
+    },
+    "gemini": {
+      "environment_names": ["GEMINI_API_KEY"],
+      "provider": {
+        "adapter": "openai_chat_completions",
+        "allowed_roles": ["researcher"],
+        "auth": "api_key",
+        "billing_fallback": "never",
+        "capability_profile": {"reasoning_class": "unverified", "cost_class": "unverified", "tool_use": false},
+        "credential": {"env_var": "GEMINI_API_KEY"},
+        "discovery_state": "credential_present_unverified",
+        "enabled": false,
+        "endpoint": "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+        "gateway_eligible": false,
+        "probe_endpoint": "https://generativelanguage.googleapis.com/v1beta/openai/models",
+        "trust_tier": "advisory"
+      }
+    }
+  }
+}

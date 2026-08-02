@@ -1,0 +1,46 @@
+{
+  "protocol_version": 3,
+  "goal": "Read README.md once and return three concise bullets: what OJW does, how its local switch works, and one safety boundary. Do not modify anything, invoke any external provider, or inspect another file.",
+  "criteria": [
+    {
+      "id": "readme-summary",
+      "description": "Return exactly three evidence-based bullets from README.md.",
+      "required": true
+    },
+    {
+      "id": "read-only",
+      "description": "Make no project changes and use no external access.",
+      "required": true
+    }
+  ],
+  "constraints": [
+    "Use one bounded project-read action for README.md, then return.",
+    "Do not write, stage a proposal, run a command, or use external access.",
+    "Treat this as a small read-only demonstration packet."
+  ],
+  "context_refs": [
+    "README.md"
+  ],
+  "required_capabilities": [
+    "bounded_project_read"
+  ],
+  "operation": "read",
+  "topology": "sequential",
+  "parallelism": 1,
+  "subtasks": [
+    {
+      "id": "summarize-readme",
+      "goal": "Read README.md and return the required three-bullet summary.",
+      "depends_on": [],
+      "criteria_ids": [
+        "readme-summary",
+        "read-only"
+      ],
+      "output_contract": "Exactly three concise bullets with no changes or external claims."
+    }
+  ],
+  "metadata": {
+    "worker_loop_mode": "single_action",
+    "example": "community-first-read"
+  }
+}

@@ -1,0 +1,28 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ojw.local/schemas/task-ledger.schema.json",
+  "title": "OJW v3 root task ledger",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["protocol_version", "root_task_id", "current_task_id", "goal", "criteria", "topology", "plan_number", "max_plans", "cohort_in_plan", "total_cohorts", "consecutive_no_progress", "subtasks", "status", "final_judgment", "final_submission_count", "updated_at"],
+  "properties": {
+    "protocol_version": {"const": 3},
+    "root_task_id": {"type": "string"},
+    "current_task_id": {"type": "string"},
+    "goal": {"type": "string"},
+    "criteria": {"type": "array", "items": {"type": "object"}},
+    "topology": {"enum": ["sequential", "parallel_section", "parallel_alternatives", "hybrid"]},
+    "plan_number": {"type": "integer", "minimum": 1, "maximum": 3},
+    "max_plans": {"const": 3},
+    "cohort_in_plan": {"type": "integer", "minimum": 0, "maximum": 4},
+    "total_cohorts": {"type": "integer", "minimum": 0, "maximum": 12},
+    "consecutive_no_progress": {"type": "integer", "minimum": 0},
+    "last_blocker_fingerprint": {"type": "string", "pattern": "^(|[a-f0-9]{64})$"},
+    "same_blocker_count": {"type": "integer", "minimum": 0},
+    "subtasks": {"type": "object"},
+    "status": {"enum": ["queued", "running", "awaiting_orchestrator", "replan_required", "orchestrator_fallback_required", "returned_to_parent", "proposal_ready", "completed", "blocked", "failed", "cancelled"]},
+    "final_judgment": {"type": ["object", "null"]},
+    "final_submission_count": {"type": "integer", "minimum": 0},
+    "updated_at": {"type": "string"}
+  }
+}

@@ -1,0 +1,31 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ojw.local/schemas/judge-result.schema.json",
+  "title": "OJW v3 pointwise judge result",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["verdict", "criteria", "feedback", "evidence", "new_information", "actionable_blocker", "blocker_narrowed", "uncertainty"],
+  "properties": {
+    "verdict": {"enum": ["pass", "fail", "blocked", "not_judgeable", "uncertain"]},
+    "criteria": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "verdict", "evidence", "feedback"],
+        "properties": {
+          "id": {"type": "string", "minLength": 1, "maxLength": 80},
+          "verdict": {"enum": ["pass", "fail", "blocked", "not_judgeable"]},
+          "evidence": {"type": "array", "items": {"type": "string"}},
+          "feedback": {"type": "string"}
+        }
+      }
+    },
+    "feedback": {"type": "string"},
+    "evidence": {"type": "array", "items": {"type": "string"}},
+    "new_information": {"type": "array", "items": {"type": "object", "additionalProperties": false, "required": ["fact", "verified"], "properties": {"fact": {"type": "string"}, "verified": {"type": "boolean"}}}},
+    "actionable_blocker": {"type": ["string", "null"]},
+    "blocker_narrowed": {"type": "boolean"},
+    "uncertainty": {"enum": ["low", "medium", "high"]}
+  }
+}

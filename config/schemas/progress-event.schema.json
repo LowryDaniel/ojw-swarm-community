@@ -1,0 +1,18 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ojw.local/schemas/progress-event.schema.json",
+  "title": "OJW v3 append-only progress event",
+  "type": "object",
+  "additionalProperties": true,
+  "required": ["event_id", "event_type", "root_task_id", "task_id", "plan_number", "timestamp"],
+  "properties": {
+    "event_id": {"type": "string", "minLength": 1},
+    "event_type": {"enum": ["dispatched", "worker_result", "deterministic_verification", "judgment", "progress", "replan", "final_judgment", "state_change", "cancelled"]},
+    "root_task_id": {"type": "string"},
+    "task_id": {"type": "string"},
+    "plan_number": {"type": "integer", "minimum": 1, "maximum": 3},
+    "cohort_number": {"type": "integer", "minimum": 0, "maximum": 4},
+    "worker_result_id": {"type": "string"},
+    "timestamp": {"type": "string"}
+  }
+}

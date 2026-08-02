@@ -1,0 +1,10 @@
+{
+  "schema_version": 1,
+  "providers": {
+    "groq": {
+      "basis": "user_attested_no_payment_method",
+      "verified_at": "1970-01-01",
+      "valid_days": 30
+    }
+  }
+}

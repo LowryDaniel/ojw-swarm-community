@@ -1,0 +1,41 @@
+# Python
+.venv/
+venv/
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Secrets
+config/.env
+config/*.env
+.env
+.env.*
+!.env.example
+secrets.yaml
+*.pem
+*.key
+
+# Runtime model assignments — regenerated at session start, provider-specific
+config/active_models.json
+
+# Runtime state — file-based agent state is local to each install
+state/
+logs/
+dist/
+.ojw-runtime/
+evals/model_effort/results/
+
+# Optional user-supplied provider discovery templates.  These remain disabled
+# and advisory-only even when their credential is present.
+config/known-providers.local.json
+config/provider-attestations.local.json
+
+# OS / IDE
+.DS_Store
+.idea/
+.vscode/
+*.swp

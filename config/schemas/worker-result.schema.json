@@ -1,0 +1,27 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ojw.local/schemas/worker-result.schema.json",
+  "title": "OJW provider-neutral worker result",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "status",
+    "summary",
+    "changed_files",
+    "tests",
+    "evidence",
+    "needs_user"
+  ],
+  "properties": {
+    "status": {
+      "type": "string",
+      "enum": ["completed", "failed", "blocked", "timeout", "token_limit"]
+    },
+    "summary": {"type": "string"},
+    "changed_files": {"type": "array", "items": {"type": "string"}},
+    "tests": {"type": "array", "items": {"type": "string"}},
+    "evidence": {"type": "array", "items": {"type": "string"}},
+    "remaining_risk": {"type": ["string", "null"], "description": "Legacy compatibility only; ignored by OJW v3.", "x-ojw-model-output": false},
+    "needs_user": {"type": "boolean"}
+  }
+}

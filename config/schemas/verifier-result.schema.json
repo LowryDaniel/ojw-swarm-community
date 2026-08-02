@@ -1,0 +1,18 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ojw.local/schemas/verifier-result.schema.json",
+  "title": "OJW provider-neutral verifier result",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["verdict", "feedback", "evidence"],
+  "properties": {
+    "verdict": {
+      "type": "string",
+      "enum": ["pass", "fail", "blocked"],
+      "description": "Judge result quality, not project health. pass means the worker output is accurate, evidence-supported, and scope-compliant even when it reports serious remaining risks; fail means the output itself is unsupported, inaccurate, materially incomplete, or out of scope; blocked means a real parent-owned action or input is required to judge it."
+    },
+    "feedback": {"type": "string"},
+    "evidence": {"type": "array", "items": {"type": "string"}},
+    "remaining_risk": {"type": ["string", "null"], "description": "Legacy compatibility only; ignored by OJW v3.", "x-ojw-model-output": false}
+  }
+}

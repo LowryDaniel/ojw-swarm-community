@@ -1,0 +1,25 @@
+{
+  "schema_version": 1,
+  "providers": {
+    "example_openai_compatible": {
+      "environment_names": ["YOUR_PROVIDER_API_KEY"],
+      "provider": {
+        "adapter": "openai_chat_completions",
+        "allowed_roles": ["researcher"],
+        "auth": "api_key",
+        "billing_fallback": "never",
+        "capability_profile": {
+          "reasoning_class": "unverified",
+          "cost_class": "unverified",
+          "tool_use": false
+        },
+        "credential": {"env_var": "YOUR_PROVIDER_API_KEY"},
+        "discovery_state": "credential_present_unverified",
+        "enabled": false,
+        "endpoint": "https://api.example.invalid/v1/chat/completions",
+        "gateway_eligible": false,
+        "trust_tier": "advisory"
+      }
+    }
+  }
+}
