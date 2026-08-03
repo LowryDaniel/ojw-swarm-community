@@ -1,6 +1,12 @@
 {
   "schema_version": "2.0",
   "active_profile": "codex",
+  "provider_failover": {
+    "enabled": true,
+    "profiles": ["codex", "claude"],
+    "usage_limit_cooldown_seconds": 21600,
+    "rate_limit_cooldown_seconds": 900
+  },
   "cache": {
     "ttl_seconds": 900,
     "max_stale_seconds": 86400,

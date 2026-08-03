@@ -154,6 +154,35 @@ def test_command_does_not_forward_controller_max_tokens_to_claude_cli(tmp_path: 
     assert "--max-tokens" not in command
 
 
+def test_plan_authenticated_cli_never_receives_metered_anthropic_credentials(
+    tmp_path: Path,
+) -> None:
+    worker, captured = _worker(
+        tmp_path,
+        base_environment={
+            "HOME": "/tmp/test-home",
+            "PATH": "/usr/bin",
+            "ANTHROPIC_API_KEY": "must-not-reach-claude",
+            "ANTHROPIC_AUTH_TOKEN": "must-not-reach-claude",
+            "CLAUDE_CODE_USE_BEDROCK": "1",
+            "CLAUDE_CODE_USE_VERTEX": "1",
+            "ANTHROPIC_BASE_URL": "https://paid.example.invalid",
+        },
+    )
+
+    assert worker.run(_spec(tmp_path)).status == "completed"
+    child_environment = captured["kwargs"]["env"]
+    assert child_environment["HOME"] == "/tmp/test-home"
+    for name in (
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "CLAUDE_CODE_USE_BEDROCK",
+        "CLAUDE_CODE_USE_VERTEX",
+        "ANTHROPIC_BASE_URL",
+    ):
+        assert name not in child_environment
+
+
 def test_budget_is_clamped_to_the_ceiling(tmp_path: Path) -> None:
     worker, _ = _worker(
         tmp_path, config=claude_worker.ClaudeConfig(budget_usd=10_000.0)

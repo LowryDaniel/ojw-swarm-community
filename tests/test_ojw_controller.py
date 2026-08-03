@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -12,6 +13,8 @@ from scripts import ojw_controller
 from scripts.appserver_worker import VirtualProjectTools
 from scripts.codex_worker import Usage, WorkerResult
 from scripts.provider_gateway import ProviderAttempt, ProviderResult
+from scripts.provider_state import ProviderStateStore
+from scripts.routing_policy import RoutingPolicy
 
 DEFAULT_WORKSPACE = str(ojw_controller.WORKSPACE_ROOT)
 
@@ -1162,14 +1165,213 @@ def test_router_result_records_time_limit_as_timeout_with_failure_phase() -> Non
     assert evidence["failure_phase"] == "turn_completion"
 
 
-def test_active_profile_selects_its_matching_worker_backend(monkeypatch) -> None:
+def test_active_profile_selects_a_cross_provider_failover_backend(monkeypatch) -> None:
     monkeypatch.setenv("OJW_ROUTING_PROFILE", "claude")
     ojw_controller._routing_profile.cache_clear()
-    assert isinstance(ojw_controller._backend_worker(), ojw_controller.ClaudeBackendWorker)
+    assert isinstance(ojw_controller._backend_worker(), ojw_controller.ProviderFailoverWorker)
 
     monkeypatch.setenv("OJW_ROUTING_PROFILE", "codex")
     ojw_controller._routing_profile.cache_clear()
-    assert isinstance(ojw_controller._backend_worker(), ojw_controller.AppServerWorker)
+    assert isinstance(ojw_controller._backend_worker(), ojw_controller.ProviderFailoverWorker)
+
+
+def test_claude_usage_exhaustion_persists_and_codex_takes_over(
+    runtime, tmp_path
+) -> None:
+    class RecordingWorker:
+        def __init__(self, result: WorkerResult) -> None:
+            self.result = result
+            self.specs = []
+
+        def run(self, spec):
+            self.specs.append(spec)
+            return self.result
+
+    claude = RecordingWorker(
+        WorkerResult(
+            task_id="ojw-test",
+            route_id="attempt-1",
+            status="failed",
+            termination_reason="claude_budget_exhausted",
+            started_at=1.0,
+            finished_at=2.0,
+            command=("claude",),
+            error="claude_budget_exhausted",
+        )
+    )
+    codex = RecordingWorker(
+        _result(
+            "attempt-1",
+            {"status": "completed", "summary": "codex fallback", "needs_user": False},
+        )
+    )
+    store = ProviderStateStore(runtime / "provider-state.json")
+    worker = ojw_controller.ProviderFailoverWorker(
+        policy=RoutingPolicy.load(ojw_controller.POLICY_PATH, profile="claude"),
+        state_store=store,
+        workers={"claude": claude, "codex": codex},
+        now=lambda: datetime(2026, 8, 3, 9, 30, tzinfo=timezone.utc),
+    )
+    route = {
+        "task_kind": "implementation",
+        "model": "sonnet",
+        "effort": "medium",
+        "parallelism": 1,
+        "permission_scope": "read_only",
+        "project_cwd": str(tmp_path),
+    }
+
+    result = worker.run(
+        ojw_controller._worker_spec(
+            task_id="ojw-test",
+            route_id="attempt-1",
+            prompt="Implement the bounded change.",
+            route=route,
+            schema=ojw_controller.WORKER_SCHEMA,
+            role="worker",
+            task_dir=runtime / "tasks" / "ojw-test",
+        )
+    )
+
+    assert result.status == "completed"
+    assert len(claude.specs) == 1
+    assert len(codex.specs) == 1
+    assert codex.specs[0].model == "gpt-5.6-terra"
+    assert store.get("claude").available is False
+    assert result.diagnostics["provider_failover"]["attempted_providers"] == [
+        "claude",
+        "codex",
+    ]
+
+
+def test_codex_usage_exhaustion_persists_and_claude_takes_over(
+    runtime, tmp_path
+) -> None:
+    class RecordingWorker:
+        def __init__(self, result: WorkerResult) -> None:
+            self.result = result
+            self.specs = []
+
+        def run(self, spec):
+            self.specs.append(spec)
+            return self.result
+
+    codex = RecordingWorker(
+        WorkerResult(
+            task_id="ojw-test",
+            route_id="attempt-1",
+            status="failed",
+            termination_reason="worker_error",
+            started_at=1.0,
+            finished_at=2.0,
+            command=("codex",),
+            error="RuntimeError: You have hit your usage limit; try again later.",
+        )
+    )
+    claude = RecordingWorker(
+        _result(
+            "attempt-1",
+            {"status": "completed", "summary": "claude fallback", "needs_user": False},
+        )
+    )
+    store = ProviderStateStore(runtime / "provider-state.json")
+    worker = ojw_controller.ProviderFailoverWorker(
+        policy=RoutingPolicy.load(ojw_controller.POLICY_PATH, profile="codex"),
+        state_store=store,
+        workers={"claude": claude, "codex": codex},
+        now=lambda: datetime(2026, 8, 3, 9, 30, tzinfo=timezone.utc),
+    )
+    route = {
+        "task_kind": "debugging",
+        "model": "gpt-5.6-sol",
+        "effort": "high",
+        "parallelism": 1,
+        "permission_scope": "read_only",
+        "project_cwd": str(tmp_path),
+    }
+
+    result = worker.run(
+        ojw_controller._worker_spec(
+            task_id="ojw-test",
+            route_id="attempt-1",
+            prompt="Diagnose the bounded failure.",
+            route=route,
+            schema=ojw_controller.WORKER_SCHEMA,
+            role="worker",
+            task_dir=runtime / "tasks" / "ojw-test",
+        )
+    )
+
+    assert result.status == "completed"
+    assert len(codex.specs) == 1
+    assert len(claude.specs) == 1
+    assert claude.specs[0].model == "opus"
+    assert store.get("codex").available is False
+    assert result.diagnostics["provider_failover"]["attempted_providers"] == [
+        "codex",
+        "claude",
+    ]
+
+
+def test_persisted_unavailable_provider_is_skipped_without_another_call(
+    runtime, tmp_path
+) -> None:
+    class RecordingWorker:
+        def __init__(self, result: WorkerResult) -> None:
+            self.result = result
+            self.specs = []
+
+        def run(self, spec):
+            self.specs.append(spec)
+            return self.result
+
+    claude = RecordingWorker(_result("unexpected", {}))
+    codex = RecordingWorker(_result("attempt-1", {"status": "completed"}))
+    store = ProviderStateStore(runtime / "provider-state.json")
+    store.disable("claude", reason_code="usage_exhausted")
+    worker = ojw_controller.ProviderFailoverWorker(
+        policy=RoutingPolicy.load(ojw_controller.POLICY_PATH, profile="claude"),
+        state_store=store,
+        workers={"claude": claude, "codex": codex},
+    )
+    route = {
+        "task_kind": "implementation",
+        "model": "sonnet",
+        "effort": "medium",
+        "parallelism": 1,
+        "permission_scope": "read_only",
+        "project_cwd": str(tmp_path),
+    }
+
+    result = worker.run(
+        ojw_controller._worker_spec(
+            task_id="ojw-test",
+            route_id="attempt-1",
+            prompt="Implement the bounded change.",
+            route=route,
+            schema=ojw_controller.WORKER_SCHEMA,
+            role="worker",
+            task_dir=runtime / "tasks" / "ojw-test",
+        )
+    )
+
+    assert result.status == "completed"
+    assert claude.specs == []
+    assert len(codex.specs) == 1
+    assert result.diagnostics["provider_failover"]["skipped_providers"] == ["claude"]
+
+
+def test_persisted_active_profile_exhaustion_selects_the_other_controller(
+    runtime, monkeypatch
+) -> None:
+    monkeypatch.setenv("OJW_ROUTING_PROFILE", "claude")
+    ProviderStateStore(runtime / "provider-state.json").disable(
+        "claude", reason_code="usage_exhausted"
+    )
+    ojw_controller._routing_profile.cache_clear()
+
+    assert ojw_controller._routing_profile().controller == "codex"
+    assert ojw_controller._controller_provider() == "codex"
 
 
 def test_claude_profile_records_its_own_controller_and_router(runtime, monkeypatch) -> None:

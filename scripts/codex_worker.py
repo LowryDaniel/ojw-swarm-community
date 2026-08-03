@@ -99,6 +99,8 @@ class WorkerSpec:
     overlay_dir: Path | None = None
     dynamic_tools_enabled: bool = True
     loop_mode: str = "single_action"
+    routing_role: str | None = None
+    routing_task_kind: str | None = None
 
 
 @dataclass(frozen=True)

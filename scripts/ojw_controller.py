@@ -1,3 +1,6 @@
+Warning: truncated output (original token count: 61748)
+Total output lines: 6086
+
 #!/usr/bin/env python3
 """OJW v3 dispatcher for a visible orchestrator and judged headless workers."""
 
@@ -22,7 +25,7 @@ import uuid
 from collections.abc import Iterator, Mapping
 from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from functools import cache
 from pathlib import Path
 from typing import Any
@@ -194,7 +197,19 @@ def _routing_profile():
     the task: routing must degrade, never block.
     """
     try:
-        return RoutingPolicy.load(POLICY_PATH).profile
+        policy = RoutingPolicy.load(POLICY_PATH)
+        if not policy.failover_enabled:
+            return policy.profile
+        registry = ProviderRegistry(PROVIDER_REGISTRY_PATH)
+        state_store = ProviderStateStore(RUNTIME_ROOT / "provider-state.json")
+        for profile_name in policy.failover_profile_names():
+            profile = policy.profile_for(profile_name)
+            if (
+                registry.allows_role(profile.controller, "controller")
+                and state_store.get(profile.controller).available
+            ):
+                return profile
+        return policy.profile
     except RoutingPolicyError:
         return RoutingPolicy({}, profile="codex").profile
 
@@ -283,20 +298,232 @@ class ClaudeBackendWorker:
 
     provider = "claude"
 
-    def __init__(self, *, kill_switch: Path | None = None) -> None:
+    def __init__(self, *, profile: Any | None = None, kill_switch: Path | None = None) -> None:
+        self.profile = profile
         self.kill_switch = kill_switch
 
     def run(self, spec: WorkerSpec) -> WorkerResult:
         worker = ClaudeCliWorker(
-            _routing_profile(),
-            spec.role or "implementation",
+            self.profile or _routing_profile(),
+            spec.routing_role or spec.role or "implementation",
             route=ClaudeRoute(model=spec.model, effort=spec.effort),
         )
         return worker.run(_projectless_spec(spec))
 
 
+class ProviderFailoverWorker:
+    """Fail across signed-in control providers with a persistent circuit."""
+
+    provider = "multi"
+    _USAGE_REASONS = frozenset(
+        {
+            "claude_budget_exhausted",
+            "claude_usage_exhausted",
+            "codex_usage_exhausted",
+            "codex_quota_exhausted",
+        }
+    )
+    _RATE_REASONS = frozenset({"claude_rate_limited", "codex_rate_limited"})
+    _AUTH_REASONS = frozenset({"claude_auth_failed", "codex_auth_failed"})
+
+    def __init__(
+        self,
+        *,
+        policy: RoutingPolicy | None = None,
+        state_store: ProviderStateStore | None = None,
+        workers: Mapping[str, Any] | None = None,
+        now: Any | None = None,
+        kill_switch: Path | None = None,
+    ) -> None:
+        self.policy = policy or RoutingPolicy.load(POLICY_PATH)
+        self.state_store = state_store or ProviderStateStore(
+            RUNTIME_ROOT / "provider-state.json"
+        )
+        self._now = now or (lambda: datetime.now(timezone.utc))
+        self.workers = dict(workers or {})
+        if "codex" not in self.workers:
+            self.workers["codex"] = AppServerWorker(kill_switch=kill_switch)
+        if "claude" not in self.workers:
+            self.workers["claude"] = ClaudeBackendWorker(
+                profile=self.policy.profile_for("claude"), kill_switch=kill_switch
+            )
+
+    def _provider_order(self, spec: WorkerSpec) -> tuple[str, ...]:
+        original = self.policy.profile.controller
+        for name in self.policy.available_profiles:
+            profile = self.policy.profile_for(name)
+            if spec.model in profile.known_models():
+                original = profile.controller
+                break
+        providers = [original]
+        providers.extend(
+            self.policy.profile_for(name).controller
+            for name in self.policy.failover_profile_names()
+        )
+        return tuple(dict.fromkeys(item for item in providers if item in self.workers))
+
+    def _adapt_spec(self, spec: WorkerSpec, provider: str) -> WorkerSpec:
+        profile_name = next(
+            (
+                name
+                for name in self.policy.available_profiles
+                if self.policy.profile_for(name).controller == provider
+            ),
+            self.policy.profile_name,
+        )
+        profile = self.policy.profile_for(profile_name)
+        routing_role = spec.routing_role
+        if routing_role and routing_role.startswith("juror:"):
+            with suppress(ValueError):
+                route = profile.juror(int(routing_role.partition(":")[2]))
+                return replace(spec, model=route.model, effort=route.effort)
+        if routing_role:
+            route = profile.role_route(routing_role)
+        elif spec.role == "router":
+            route = profile.role_route("router")
+        else:
+            task_kind = spec.routing_task_kind or "implementation"
+            if task_kind == "parallel":
+                task_kind = "research"
+            route = profile.route_for(task_kind)
+        return replace(spec, model=route.model, effort=route.effort)
+
+    @classmethod
+    def _availability_failure(cls, provider: str, result: WorkerResult) -> str | None:
+        reason = result.termination_reason.casefold()
+        if reason in cls._USAGE_REASONS:
+            return "usage"
+        if reason in cls._RATE_REASONS:
+            return "rate"
+        if reason in cls._AUTH_REASONS:
+            return "auth"
+        if result.status == "completed":
+            return None
+        detail = f"{result.termination_reason} {result.error or ''}".casefold()
+        if "token_budget" in detail or "token budget" in detail or "context" in detail:
+            return None
+        if re.search(r"(?:usage|spend) limit|quota|credits? exhausted|insufficient credits", detail):
+            return "usage"
+        if re.search(r"rate.?limit|\b429\b|too many requests", detail):
+            return "rate"
+        if re.search(r"unauthori[sz]ed|authentication|invalid api key|login required", detail):
+            return "auth"
+        return None
+
+    def _record_unavailable(self, provider: str, kind: str) -> None:
+        observed = self._now()
+        if kind == "auth":
+            self.state_store.disable(provider, reason_code="authentication_failed", now=observed)
+            _routing_profile.cache_clear()
+            return
+        key = (
+            "rate_limit_cooldown_seconds"
+            if kind == "rate"
+            else "usage_limit_cooldown_seconds"
+        )
+        default = 900 if kind == "rate" else 21_600
+        try:
+            seconds = max(60, int(self.policy.provider_failover.get(key, default)))
+        except (TypeError, ValueError):
+            seconds = default
+        self.state_store.suspend(
+            provider,
+            reset_at=observed + timedelta(seconds=seconds),
+            reason_code=f"{kind}_exhausted" if kind == "usage" else "rate_limited",
+            reset_source="policy_cooldown",
+            now=observed,
+        )
+        _routing_profile.cache_clear()
+
+    @staticmethod
+    def _invocation(provider: str, spec: WorkerSpec, result: WorkerResult) -> dict[str, Any]:
+        return {
+            "provider": provider,
+            "role": spec.routing_role or spec.role,
+            "model": spec.model,
+            "effort": spec.effort,
+            "status": result.status,
+            "termination_reason": result.termination_reason,
+            "usage": result.usage.to_dict(),
+            "duration_seconds": result.duration_seconds,
+        }
+
+    @staticmethod
+    def _decorate(
+        result: WorkerResult,
+        *,
+        attempted: list[str],
+        skipped: list[str],
+        invocations: list[dict[str, Any]],
+    ) -> WorkerResult:
+        diagnostics = dict(result.diagnostics)
+        diagnostics["invocations"] = invocations
+        diagnostics["provider_failover"] = {
+            "attempted_providers": attempted,
+            "skipped_providers": skipped,
+        }
+        return replace(result, diagnostics=diagnostics)
+
+    def run(self, spec: WorkerSpec) -> WorkerResult:
+        attempted: list[str] = []
+        skipped: list[str] = []
+        invocations: list[dict[str, Any]] = []
+        last_result: WorkerResult | None = None
+        for provider in self._provider_order(spec):
+            if not self.state_store.get(provider, now=self._now()).available:
+                skipped.append(provider)
+                continue
+            adapted = self._adapt_spec(spec, provider)
+            attempted.append(provider)
+            result = self.workers[provider].run(adapted)
+            recorded = result.diagnostics.get("invocations")
+            if isinstance(recorded, list) and any(
+                isinstance(item, dict) for item in recorded
+            ):
+                invocations.extend(item for item in recorded if isinstance(item, dict))
+            else:
+                invocations.append(self._invocation(provider, adapted, result))
+            last_result = result
+            failure = self._availability_failure(provider, result)
+            if failure is None:
+                if result.status == "completed":
+                    self.state_store.mark_available(provider, now=self._now())
+                return self._decorate(
+                    result,
+                    attempted=attempted,
+                    skipped=skipped,
+                    invocations=invocations,
+                )
+            self._record_unavailable(provider, failure)
+
+        if last_result is None:
+            now = time.time()
+            last_result = WorkerResult(
+                task_id=spec.task_id,
+                route_id=spec.route_id,
+                status="blocked",
+                termination_reason="all_control_providers_unavailable",
+                started_at=now,
+                finished_at=now,
+                command=("ojw-provider-failover-guard",),
+                error="all_control_providers_unavailable",
+            )
+        return self._decorate(
+            last_result,
+            attempted=attempted,
+            skipped=skipped,
+            invocations=invocations,
+        )
+
+
 def _backend_worker() -> Any:
     """The worker backend declared by the active routing profile."""
+    try:
+        policy = RoutingPolicy.load(POLICY_PATH)
+    except RoutingPolicyError:
+        policy = RoutingPolicy({}, profile="codex")
+    if policy.failover_enabled:
+        return ProviderFailoverWorker(policy=policy, kill_switch=KILL_SWITCH)
     backend = getattr(_routing_profile(), "worker_backend", "appserver")
     if backend == "claude_cli":
         return ClaudeBackendWorker(kill_switch=KILL_SWITCH)
@@ -1768,2161 +1995,7 @@ def _result_payload(result: WorkerResult) -> dict[str, Any]:
         "last_event_method": _scrub_text(str(result.diagnostics.get("last_event_method", "")), 120),
         "return_code": result.return_code,
         "tool_calls_started": int(tool_calls_started or 0)
-        if isinstance(tool_calls_started, int)
-        else 0,
-        "tool_calls_completed": int(tool_calls_completed or 0)
-        if isinstance(tool_calls_completed, int)
-        else 0,
-        "post_tool_elapsed_seconds": post_tool_elapsed
-        if isinstance(post_tool_elapsed, (int, float))
-        else None,
-        "protocol_events": _scrub(timeline if isinstance(timeline, list) else []),
-        "recovery": recovery,
-        "copilot_fallback": (
-            _scrub(copilot_fallback) if isinstance(copilot_fallback, dict) else None
-        ),
-        "model_invocations": _result_invocations(result),
-    }
-
-
-def _verifier_route(route: dict[str, Any]) -> tuple[str, str]:
-    if route.get("permission_scope") == "read_only":
-        # Evidence review is bounded synthesis with read tools, not a second deep audit.
-        # The primary-judge seat reliably finishes the schema instead of exhausting
-        # the verifier budget.
-        return _role_route("primary_judge")
-    if route["task_kind"] == "security" or route["effort"] in {"xhigh", "max", "ultra"}:
-        return _role_route("high_stakes_judge")
-    if route["effort"] == "high":
-        return _role_route("deep_judge")
-    return _role_route("primary_judge")
-
-
-def _escalated(route: dict[str, Any]) -> dict[str, Any] | None:
-    target = _routing_profile().escalate(route["model"], route["effort"])
-    if not target:
-        return None
-    escalated = dict(route)
-    escalated["model"], escalated["effort"] = target.model, target.effort
-    escalated["validated_ultra"] = False
-    escalated["rationale"] = "adaptive_v3_escalation"
-    return escalated
-
-
-def _read_evidence_correction_route(route: dict[str, Any]) -> dict[str, Any] | None:
-    """Collapse a rejected legacy read fanout into one bounded evidence correction."""
-    if not (
-        route.get("permission_scope") == "read_only"
-        and route.get("task_kind") == "parallel"
-    ):
-        return None
-    correction = dict(route)
-    correction_model, correction_effort = _role_route("evidence_correction")
-    correction.update(
-        {
-            "task_kind": "research",
-            "model": correction_model,
-            "effort": correction_effort,
-            "parallelism": 1,
-            "validated_ultra": False,
-            "rationale": "one_bounded_evidence_correction",
-        }
-    )
-    return correction
-
-
-def _next_route_after_verifier_failure(route: dict[str, Any]) -> dict[str, Any] | None:
-    return _read_evidence_correction_route(route) or _escalated(route)
-
-
-def _run_registered_verifier_deterministically(
-    project: Path,
-    overlay: Path,
-    attempt_id: str,
-    entry: dict[str, Any],
-) -> dict[str, Any]:
-    """Run the fixed project verifier under controller authority before model judgment."""
-    tools = VirtualProjectTools(
-        project,
-        overlay,
-        writable=False,
-        verifier=True,
-        verifier_attempt=attempt_id,
-        verifier_entry=entry,
-    )
-    response = tools.call("run_registered_verifier", {})
-    evidence = _read_json(overlay.parent / "registered-verifier.json")
-    evidence["tool_success"] = response.get("success") is True
-    return evidence
-
-
-def _worker_spec(
-    *,
-    task_id: str,
-    route_id: str,
-    prompt: str,
-    route: dict[str, Any],
-    schema: Path,
-    role: str,
-    task_dir: Path,
-    overlay_dir: Path | None = None,
-) -> WorkerSpec:
-    sandbox = "workspace-write" if route["permission_scope"] == "workspace_write" else "read-only"
-    timeout_seconds = {
-        "router": ROUTER_TIMEOUT_SECONDS,
-        "worker": WORKER_TIMEOUT_SECONDS,
-        "verifier": VERIFIER_TIMEOUT_SECONDS,
-    }.get(role, VERIFIER_TIMEOUT_SECONDS)
-    return WorkerSpec(
-        task_id=task_id,
-        route_id=route_id,
-        prompt=prompt,
-        cwd=Path(route["project_cwd"]),
-        model=route["model"],
-        effort=route["effort"],
-        sandbox=sandbox,
-        output_schema=schema,
-        timeout_seconds=timeout_seconds,
-        max_tokens=HARD_INVOCATION_TOKEN_BUDGET,
-        validated_ultra=False,
-        role=role,
-        project_root=Path(route["project_cwd"]),
-        overlay_dir=overlay_dir or task_dir / f"overlay-{route_id}",
-        loop_mode=str(route.get("worker_loop_mode") or "single_action"),
-    )
-
-
-@contextmanager
-def _named_lease(path: Path, timeout: float = 600) -> Iterator[None]:
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
-    handle = os.fdopen(fd, "r+")
-    deadline = time.monotonic() + timeout
-    try:
-        while True:
-            try:
-                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except BlockingIOError:
-                if KILL_SWITCH.exists() or time.monotonic() >= deadline:
-                    raise TimeoutError(f"lease unavailable: {path.name}") from None
-                time.sleep(0.1)
-        yield
-    finally:
-        try:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-        finally:
-            handle.close()
-
-
-@contextmanager
-def _worker_slot(timeout: float = 600) -> Iterator[None]:
-    LEASES_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
-    deadline = time.monotonic() + timeout
-    handles: list[Any] = []
-    try:
-        while True:
-            for index in range(GLOBAL_WORKER_SLOTS):
-                path = LEASES_DIR / f"worker-{index}.lock"
-                handle = open(path, "a+", encoding="utf-8")  # noqa: SIM115 - held until slot release
-                os.chmod(path, 0o600)
-                try:
-                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except BlockingIOError:
-                    handle.close()
-                    continue
-                handles.append(handle)
-                yield
-                return
-            if KILL_SWITCH.exists() or time.monotonic() >= deadline:
-                raise TimeoutError("global OJW worker capacity unavailable")
-            time.sleep(0.1)
-    finally:
-        for handle in handles:
-            try:
-                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-            finally:
-                handle.close()
-
-
-def _run_worker(worker: Any, spec: WorkerSpec) -> WorkerResult:
-    if KILL_SWITCH.exists():
-        raise RuntimeError("OJW kill switch is active")
-    task_dir = _context_budget_path(spec.task_id)
-    cancellation_marker = (
-        task_dir.parent / CANCELLATION_MARKER if task_dir is not None else None
-    )
-    if cancellation_marker is not None and cancellation_marker.is_file():
-        raise TaskCancelledError("OJW task was cancelled")
-    with _worker_slot():
-        if KILL_SWITCH.exists():
-            raise RuntimeError("OJW kill switch is active")
-        if cancellation_marker is not None and cancellation_marker.is_file():
-            raise TaskCancelledError("OJW task was cancelled")
-        exhausted = _context_budget_exhausted_result(spec)
-        if exhausted is not None:
-            return exhausted
-        bounded_spec = _bound_invocation_to_remaining_context(spec)
-        result = _record_and_enforce_context_budget(
-            bounded_spec,
-            worker.run(bounded_spec),
-        )
-        if cancellation_marker is not None and cancellation_marker.is_file():
-            raise TaskCancelledError("OJW task was cancelled")
-        return result
-
-
-def _context_budget_path(task_id: str) -> Path | None:
-    if not re.fullmatch(r"ojw-[a-f0-9]{20}", task_id):
-        return None
-    task_dir = TASKS_DIR / task_id
-    return task_dir / "context-budget.json" if task_dir.is_dir() else None
-
-
-def _deep_effort(spec: WorkerSpec) -> bool:
-    return spec.role == "worker" and EFFORT_RANK.get(spec.effort, 0) >= EFFORT_RANK["high"]
-
-
-def _context_budget_state(spec: WorkerSpec) -> tuple[dict[str, Any], int, int, int] | None:
-    path = _context_budget_path(spec.task_id)
-    if path is None:
-        return None
-    with _queue_lock():
-        record = _read_json(path)
-    limit = int(
-        record.get(
-            "cumulative_limit",
-            CUMULATIVE_CONTEXT_TOKEN_BUDGET_DEEP
-            if _deep_effort(spec)
-            else CUMULATIVE_CONTEXT_TOKEN_BUDGET_STANDARD,
-        )
-        or CUMULATIVE_CONTEXT_TOKEN_BUDGET_STANDARD
-    )
-    total = int(record.get("total_tokens", 0) or 0)
-    return record, limit, total, max(0, limit - total)
-
-
-def _bound_invocation_to_remaining_context(spec: WorkerSpec) -> WorkerSpec:
-    state = _context_budget_state(spec)
-    if state is None:
-        return spec
-    _record, _limit, _total, remaining = state
-    return replace(spec, max_tokens=min(spec.max_tokens, remaining))
-
-
-def _context_budget_exhausted_result(spec: WorkerSpec) -> WorkerResult | None:
-    state = _context_budget_state(spec)
-    if state is None:
-        return None
-    record, limit, total, remaining = state
-    if remaining >= MIN_INVOCATION_CONTEXT_BUDGET:
-        return None
-    reason = (
-        "cumulative_context_budget_exhausted"
-        if total >= limit
-        else "insufficient_remaining_context_budget"
-    )
-    now = time.time()
-    return WorkerResult(
-        task_id=spec.task_id,
-        route_id=spec.route_id,
-        status="token_limit",
-        termination_reason=reason,
-        started_at=now,
-        finished_at=now,
-        command=("ojw-context-budget",),
-        error=(
-            "task cumulative context budget exhausted before invocation"
-            if total >= limit
-            else "too little task context budget remains to start a safe invocation"
-        ),
-        diagnostics={
-            "context_budget": {
-                "active_limit": ACTIVE_CONTEXT_TOKEN_BUDGET,
-                "hard_invocation_limit": HARD_INVOCATION_TOKEN_BUDGET,
-                "cumulative_limit": limit,
-                "total_tokens": total,
-                "remaining_tokens": remaining,
-                "minimum_invocation_tokens": MIN_INVOCATION_CONTEXT_BUDGET,
-                "model_invoked": False,
-            }
-        },
-    )
-
-
-def _record_and_enforce_context_budget(
-    spec: WorkerSpec, result: WorkerResult
-) -> WorkerResult:
-    active_overshoot = False
-    if spec.role in {"worker", "verifier"}:
-        invocation_usage_seen = False
-        invocation_records = result.diagnostics.get("invocations")
-        if isinstance(invocation_records, list):
-            for invocation in invocation_records:
-                usage = invocation.get("usage") if isinstance(invocation, dict) else None
-                total = usage.get("total_tokens") if isinstance(usage, dict) else None
-                if isinstance(total, int):
-                    invocation_usage_seen = True
-                    active_overshoot = (
-                        active_overshoot or total > ACTIVE_CONTEXT_TOKEN_BUDGET
-                    )
-        if not invocation_usage_seen:
-            active_overshoot = result.usage.total_tokens > ACTIVE_CONTEXT_TOKEN_BUDGET
-    hard_overshoot = result.usage.total_tokens > HARD_INVOCATION_TOKEN_BUDGET
-    path = _context_budget_path(spec.task_id)
-    if path is None:
-        if (active_overshoot or hard_overshoot) and result.status == "completed":
-            return replace(
-                result,
-                status="token_limit",
-                termination_reason=(
-                    "hard_context_budget_exceeded"
-                    if hard_overshoot
-                    else "active_context_budget_exceeded"
-                ),
-                error="model invocation exceeded context budget",
-            )
-        return result
-    with _queue_lock():
-        record = _read_json(path)
-        deep = record.get("task_effort_tier") == "deep" or _deep_effort(spec)
-        cumulative_limit = (
-            CUMULATIVE_CONTEXT_TOKEN_BUDGET_DEEP
-            if deep
-            else CUMULATIVE_CONTEXT_TOKEN_BUDGET_STANDARD
-        )
-        total_tokens = int(record.get("total_tokens", 0) or 0) + result.usage.total_tokens
-        cumulative_overshoot = total_tokens > cumulative_limit
-        invocations = record.get("invocations", [])
-        if not isinstance(invocations, list):
-            invocations = []
-        invocations.append(
-            {
-                "route_id": spec.route_id,
-                "role": spec.role,
-                "model": spec.model,
-                "effort": spec.effort,
-                "usage": result.usage.to_dict(),
-                "status": result.status,
-                "termination_reason": result.termination_reason,
-            }
-        )
-        record = {
-            "active_limit": ACTIVE_CONTEXT_TOKEN_BUDGET,
-            "hard_invocation_limit": HARD_INVOCATION_TOKEN_BUDGET,
-            "cumulative_limit": cumulative_limit,
-            "task_effort_tier": "deep" if deep else "standard",
-            "total_tokens": total_tokens,
-            "overshoot": bool(
-                record.get("overshoot")
-                or active_overshoot
-                or hard_overshoot
-                or cumulative_overshoot
-            ),
-            "invocations": invocations,
-            "updated_at": _now(),
-        }
-        _atomic_json(path, record)
-    diagnostics = dict(result.diagnostics)
-    diagnostics["context_budget"] = {
-        key: record[key]
-        for key in (
-            "active_limit",
-            "hard_invocation_limit",
-            "cumulative_limit",
-            "task_effort_tier",
-            "total_tokens",
-            "overshoot",
-        )
-    }
-    diagnostics["context_budget"]["active_overshoot"] = active_overshoot
-    enforced = replace(result, diagnostics=diagnostics)
-    if (
-        active_overshoot or hard_overshoot or cumulative_overshoot
-    ) and result.status == "completed":
-        termination_reason = (
-            "cumulative_context_budget_exceeded"
-            if cumulative_overshoot
-            else "hard_context_budget_exceeded"
-            if hard_overshoot
-            else "active_context_budget_exceeded"
-        )
-        return replace(
-            enforced,
-            status="token_limit",
-            termination_reason=termination_reason,
-            error="context budget overshoot cannot be accepted as success",
-        )
-    return enforced
-
-
-def _worker_failure_requires_immediate_parent_return(
-    result: WorkerResult,
-) -> bool:
-    return result.status != "completed"
-
-
-def _parallel_prompts(prompt: str, count: int) -> list[str]:
-    item_pattern = re.compile(r"(?m)^\s*(?:[-*]|\d+[.)])\s+(.+)$")
-    matches = [match for match in item_pattern.finditer(prompt) if match.group(1).strip()]
-    listed = [match.group(1).strip() for match in matches]
-    removed = 0
-
-    def remove_sibling_objectives(match: re.Match[str]) -> str:
-        nonlocal removed
-        if removed >= count:
-            return match.group(0)
-        removed += 1
-        return ""
-
-    shared_prompt = item_pattern.sub(remove_sibling_objectives, prompt)
-    lenses = ("correctness", "security", "operability", "performance")
-    prompts = []
-    for index in range(count):
-        focus = (
-            listed[index]
-            if index < len(listed)
-            else f"an independent {lenses[index % len(lenses)]} analysis"
-        )
-        prompts.append(
-            f"Parallel branch {index + 1} of {count}. Your only analysis objective is: {focus}. "
-            "The parent packet's multi-branch wording is orchestration context; do not execute "
-            "sibling objectives. Do not delegate, and finalize once bounded evidence "
-            "is sufficient.\n\n" + shared_prompt
-        )
-    return prompts
-
-
-def _zero_token_startup_failure(result: WorkerResult) -> bool:
-    usage = result.usage
-    zero_usage = not any(
-        (
-            usage.input_tokens,
-            usage.cached_input_tokens,
-            usage.output_tokens,
-            usage.reasoning_output_tokens,
-        )
-    )
-    phase = str(result.diagnostics.get("phase", ""))
-    tool_calls = int(result.diagnostics.get("tool_calls_started", 0) or 0)
-    return (
-        result.status in {"failed", "timeout"}
-        and zero_usage
-        and tool_calls == 0
-        and phase in {"initialize_response", "thread_start_response", "turn_start_response"}
-    )
-
-
-def _run_parallel_workers(
-    worker: Any,
-    *,
-    task_id: str,
-    attempt_id: str,
-    prompt: str,
-    route: dict[str, Any],
-    task_dir: Path,
-    branch_prompts: list[str] | None = None,
-    branch_criteria: list[list[dict[str, Any]]] | None = None,
-) -> WorkerResult:
-    count = int(route["parallelism"])
-    prompts = branch_prompts or _parallel_prompts(prompt, count)
-    count = len(prompts)
-
-    def criteria_for_branch(index: int) -> list[dict[str, Any]]:
-        if branch_criteria is not None and index < len(branch_criteria):
-            return list(branch_criteria[index])
-        return list(route.get("criteria", []))
-
-    specs = [
-        _worker_spec(
-            task_id=task_id,
-            route_id=f"{attempt_id}-branch-{index + 1}",
-            prompt=branch_prompt,
-            route=route,
-            schema=WORKER_SCHEMA,
-            role="worker",
-            task_dir=task_dir,
-            overlay_dir=task_dir / f"overlay-{attempt_id}-branch-{index + 1}",
-        )
-        for index, branch_prompt in enumerate(prompts)
-    ]
-    with concurrent.futures.ThreadPoolExecutor(max_workers=count) as executor:
-        initial_results = list(executor.map(lambda spec: _run_worker(worker, spec), specs))
-    results = initial_results
-    all_results = list(initial_results)
-    parallel_recovery = "none"
-    if all(_zero_token_startup_failure(result) for result in initial_results):
-        for index, result in enumerate(initial_results, 1):
-            _atomic_json(
-                task_dir / f"{attempt_id}-branch-{index}-initial.json",
-                _result_payload(result),
-            )
-            initial_judgment = _automatic_infrastructure_judgment(
-                worker_result_id=f"{attempt_id}-branch-{index}-initial",
-                criteria=criteria_for_branch(index - 1),
-                feedback="Initial branch failed before producing substantive content.",
-            )
-            _atomic_json(
-                task_dir / f"{attempt_id}-branch-{index}-initial-judgment.json",
-                initial_judgment,
-            )
-            _append_v3_event(
-                task_dir,
-                "judgment",
-                worker_result_id=f"{attempt_id}-branch-{index}-initial",
-                verdict="not_judgeable",
-                evidence=f"{attempt_id}-branch-{index}-initial-judgment.json",
-            )
-        retry_specs = [
-            _worker_spec(
-                task_id=task_id,
-                route_id=f"{attempt_id}-branch-{index + 1}-serial-retry",
-                prompt=branch_prompt,
-                route=route,
-                schema=WORKER_SCHEMA,
-                role="worker",
-                task_dir=task_dir,
-                overlay_dir=task_dir / f"overlay-{attempt_id}-branch-{index + 1}",
-            )
-            for index, branch_prompt in enumerate(prompts)
-        ]
-        results = [_run_worker(worker, spec) for spec in retry_specs]
-        all_results.extend(results)
-        parallel_recovery = "serial_retry_after_zero_token_startup"
-    for index, result in enumerate(results, 1):
-        _atomic_json(task_dir / f"{attempt_id}-branch-{index}.json", _result_payload(result))
-
-    judge_each_branch = count > 0
-    judge_route = dict(route)
-    if judge_each_branch:
-        judge_model, judge_effort = _verifier_route(route)
-        judge_route.update(
-            {
-                "model": judge_model,
-                "effort": judge_effort,
-                "permission_scope": "read_only",
-                "validated_ultra": False,
-                "task_kind": "research",
-            }
-        )
-    branch_judgments: list[dict[str, Any]] = []
-    for index, result in enumerate(results, 1):
-        branch_output = result.structured_output if isinstance(result.structured_output, dict) else {}
-        branch_summary = str(
-            branch_output.get("summary", "no summary")
-            if isinstance(branch_output, dict)
-            else "no summary"
-        )
-        stored_judgment = _read_json(
-            task_dir / f"{attempt_id}-branch-{index}-judgment.json"
-        )
-        if stored_judgment.get("verdict"):
-            exact_criteria = criteria_for_branch(index - 1)
-            normalised_stored = _normalise_judgment(
-                stored_judgment,
-                criteria=exact_criteria,
-                worker_result_id=f"{attempt_id}-branch-{index}",
-                judge_kind=str(stored_judgment.get("judge_kind", "primary")),
-                judge_status=str(stored_judgment.get("judge_status", "completed")),
-            )
-            branch_judgments.append(
-                {
-                    "route_id": f"{attempt_id}-branch-{index}",
-                    "verdict": str(normalised_stored.get("verdict")),
-                    "feedback": str(normalised_stored.get("feedback", "")),
-                    "evidence": normalised_stored.get("evidence", []),
-                    "branch_summary": branch_summary,
-                    "branch_output": branch_output,
-                    "branch_status": result.status,
-                    "judge_status": str(
-                        normalised_stored.get("judge_status", "completed")
-                    ),
-                    "uncertainty": normalised_stored.get("uncertainty", "high"),
-                }
-            )
-            continue
-        if not judge_each_branch:
-            verdict = (
-                "pass"
-                if result.status == "completed"
-                and branch_output.get("status") == "completed"
-                else "fail"
-            )
-            feedback = "" if verdict == "pass" else "Parallel branch execution did not complete cleanly."
-            branch_judgments.append(
-                {
-                    "route_id": f"{attempt_id}-branch-{index}",
-                    "verdict": verdict,
-                    "feedback": feedback,
-                    "evidence": [],
-                    "branch_summary": branch_summary,
-                    "branch_output": branch_output,
-                    "branch_status": result.status,
-                    "judge_status": "not_run",
-                }
-            )
-            continue
-        judge_status = "not_run"
-        branch_overlay = task_dir / f"overlay-{attempt_id}-branch-{index}"
-        deterministic_evidence: dict[str, Any] = {}
-        if (
-            route.get("permission_scope") == "workspace_write"
-            and route.get("registered_verifier") is True
-            and (bool(branch_output) or bool(staged_files(branch_overlay)))
-        ):
-            verifier_entry = registered_verifier(Path(route["project_cwd"]))
-            if isinstance(verifier_entry, dict):
-                deterministic_evidence = _run_registered_verifier_deterministically(
-                    Path(route["project_cwd"]),
-                    branch_overlay,
-                    f"{attempt_id}-branch-{index}",
-                    verifier_entry,
-                )
-                _atomic_json(
-                    task_dir / f"{attempt_id}-branch-{index}-deterministic.json",
-                    deterministic_evidence,
-                )
-            branch_output["changed_files"] = staged_files(branch_overlay)
-        if result.status != "completed" and not branch_output:
-            judge_status = "not_judgeable"
-            branch_judgment = _automatic_infrastructure_judgment(
-                worker_result_id=f"{attempt_id}-branch-{index}",
-                criteria=criteria_for_branch(index - 1),
-                feedback="Branch returned no substantive content after infrastructure failure.",
-            )
-        else:
-            branch_prompt = prompts[index - 1] if index - 1 < len(prompts) else f"Branch {index}."
-            branch_judge_route = dict(judge_route)
-            branch_judge_route["criteria"] = criteria_for_branch(index - 1)
-            judge_spec = _worker_spec(
-                task_id=task_id,
-                route_id=f"{attempt_id}-branch-{index}-judge",
-                prompt=_verifier_prompt(
-                    branch_prompt,
-                    branch_judge_route,
-                    branch_output,
-                ),
-                route=branch_judge_route,
-                schema=JUDGE_SCHEMA,
-                role="verifier",
-                task_dir=task_dir,
-                overlay_dir=branch_overlay,
-            )
-            judge_result = _run_worker(worker, judge_spec)
-            all_results.append(judge_result)
-            _atomic_json(
-                task_dir / f"{attempt_id}-branch-{index}-judge.json",
-                _result_payload(judge_result),
-            )
-            if (
-                judge_result.status == "completed"
-                and isinstance(judge_result.structured_output, dict)
-            ):
-                judge_status = "completed"
-                branch_judgment = _normalise_judgment(
-                    judge_result.structured_output,
-                    criteria=criteria_for_branch(index - 1),
-                    worker_result_id=f"{attempt_id}-branch-{index}",
-                    judge_kind="primary",
-                    judge_status=judge_status,
-                )
-            else:
-                judge_status = "infrastructure_failure"
-                branch_judgment = _automatic_infrastructure_judgment(
-                    worker_result_id=f"{attempt_id}-branch-{index}",
-                    criteria=criteria_for_branch(index - 1),
-                    feedback="Branch judge failed to return a structured verdict.",
-                )
-                branch_judgment["judge_status"] = judge_status
-        if deterministic_evidence and deterministic_evidence.get("status") != "passed":
-            branch_judgment["verdict"] = "fail"
-            branch_judgment["feedback"] = "Deterministic project verifier vetoed this branch."
-        if judge_status == "not_judgeable":
-            _atomic_json(
-                task_dir / f"{attempt_id}-branch-{index}-judge.json",
-                branch_judgment,
-            )
-        branch_judgment["judge_status"] = judge_status
-        _atomic_json(
-            task_dir / f"{attempt_id}-branch-{index}-judgment.json",
-            branch_judgment,
-        )
-        branch_judgments.append(
-            {
-                "route_id": f"{attempt_id}-branch-{index}",
-                "verdict": str(branch_judgment.get("verdict", "fail")),
-                "feedback": str(branch_judgment.get("feedback", "")),
-                "evidence": branch_judgment.get("evidence", []),
-                "branch_summary": branch_summary,
-                "branch_output": branch_output,
-                "branch_status": result.status,
-                "judge_status": judge_status,
-                "uncertainty": branch_judgment.get("uncertainty", "high"),
-            }
-        )
-        _append_v3_event(
-            task_dir,
-            "judgment",
-            worker_result_id=f"{attempt_id}-branch-{index}",
-            verdict=branch_judgments[-1]["verdict"],
-            evidence=f"{attempt_id}-branch-{index}-judgment.json",
-        )
-
-    passing_indices = [
-        index
-        for index, judgement in enumerate(branch_judgments, 1)
-        if judgement["verdict"] == "pass" and judgement["branch_status"] == "completed"
-    ]
-    topology = str(route.get("topology", "parallel_alternatives"))
-    combination_required = topology in {"parallel_section", "hybrid"} and len(passing_indices) == count
-    selection_required = len(passing_indices) > 1 and not combination_required
-    best_index = passing_indices[0] if len(passing_indices) == 1 else None
-    fallback_index = passing_indices[0] if selection_required else None
-    selection_candidates = [
-        {
-            "route_id": branch_judgments[index - 1]["route_id"],
-            "summary": branch_judgments[index - 1]["branch_summary"],
-            "output": branch_judgments[index - 1]["branch_output"],
-            "judge_feedback": branch_judgments[index - 1]["feedback"],
-            "judge_evidence": branch_judgments[index - 1]["evidence"],
-            "proposal_overlay": (
-                f"overlay-{attempt_id}-branch-{index}"
-                if route.get("permission_scope") == "workspace_write"
-                else None
-            ),
-        }
-        for index in passing_indices
-    ]
-
-    summary = [
-        (
-            f"Branch {index}: verdict={judgement['verdict']}; "
-            f"status={judgement['branch_status']}; "
-            f"summary={_scrub_text(judgement['branch_summary'], 200)}"
-        )
-        for index, judgement in enumerate(branch_judgments, 1)
-    ]
-    if best_index is not None:
-        summary.append(
-            f"Selected branch {best_index}: "
-            f"{_scrub_text(branch_judgments[best_index - 1]['branch_summary'], 240)}"
-        )
-    elif combination_required:
-        summary.append("All passing branches retained for parent orchestrator combination.")
-    elif selection_required:
-        candidate_numbers = ", ".join(str(index) for index in passing_indices)
-        summary.append(
-            "Parent orchestrator tie-break required among passing branches "
-            f"{candidate_numbers}. No remaining_risk value was used for ranking."
-        )
-    else:
-        summary.append("No branch passed the branch-level judge.")
-    usage = Usage(
-        input_tokens=sum(result.usage.input_tokens for result in all_results),
-        cached_input_tokens=sum(result.usage.cached_input_tokens for result in all_results),
-        output_tokens=sum(result.usage.output_tokens for result in all_results),
-        reasoning_output_tokens=sum(
-            result.usage.reasoning_output_tokens for result in all_results
-        ),
-    )
-    evidence = [f"{attempt_id}-branch-{index}.json" for index in range(1, count + 1)]
-    if parallel_recovery != "none":
-        evidence.extend(
-            f"{attempt_id}-branch-{index}-initial.json" for index in range(1, count + 1)
-        )
-    if judge_each_branch:
-        evidence.extend(
-            f"{attempt_id}-branch-{index}-judge.json" for index in range(1, len(branch_judgments) + 1)
-        )
-    success = (
-        len(passing_indices) == count
-        if topology in {"parallel_section", "hybrid"}
-        else bool(passing_indices)
-    )
-    semantic_exhaustion = (
-        not success
-        and judge_each_branch
-        and bool(branch_judgments)
-        and all(
-            judgment["branch_status"] == "completed"
-            and judgment["judge_status"] == "completed"
-            for judgment in branch_judgments
-        )
-    )
-    manifest = _read_json(task_dir / "manifest.json")
-    recovery_round = int(manifest.get("recovery_round", 0) or 0)
-    max_corrections = int(
-        manifest.get(
-            "max_recovery_rounds",
-            2
-            if int(manifest.get("protocol_version", manifest.get("schema_version", 1)) or 1) < 3
-            else 0,
-        )
-        or 0
-    )
-    prior_failure_signature = str(manifest.get("prior_failure_signature", ""))
-    failure_signature = (
-        _parallel_failure_signature(branch_judgments) if semantic_exhaustion else ""
-    )
-    if success:
-        loop_state = "success"
-        loop_progress = "passed"
-        loop_next_action = "parent_select_or_continue"
-    elif semantic_exhaustion and prior_failure_signature == failure_signature:
-        loop_state = "stalled"
-        loop_progress = "repeated_failure_signature"
-        loop_next_action = "parent_reframe_or_continue_directly"
-    elif semantic_exhaustion and recovery_round >= max_corrections:
-        loop_state = "correction_cap"
-        loop_progress = "changed_but_unresolved"
-        loop_next_action = "parent_reframe_or_continue_directly"
-    elif semantic_exhaustion:
-        loop_state = "replan_required"
-        loop_progress = (
-            "changed_failure_signature" if prior_failure_signature else "initial_failure"
-        )
-        loop_next_action = "parent_dispatch_linked_recovery"
-    else:
-        loop_state = "infrastructure_failure"
-        loop_progress = "not_evaluated"
-        loop_next_action = "bounded_infrastructure_recovery_or_parent_fallback"
-
-    rejected_candidates = [
-        {
-            "route_id": judgment["route_id"],
-            "summary": judgment["branch_summary"],
-            "output": judgment["branch_output"],
-            "judge_feedback": judgment["feedback"],
-            "judge_evidence": judgment["evidence"],
-        }
-        for judgment in branch_judgments
-        if judgment["verdict"] != "pass"
-    ]
-    if semantic_exhaustion:
-        summary.append(
-            f"Parent orchestrator loop state: {loop_state}; correction round "
-            f"{recovery_round} of {max_corrections}."
-        )
-    execution_completed = success or semantic_exhaustion
-    structured_status = "completed" if success else "blocked" if semantic_exhaustion else "failed"
-    worker_termination = (
-        "success" if success else "semantic_exhaustion" if semantic_exhaustion else "worker_error"
-    )
-    structured = {
-        "status": structured_status,
-        "summary": "\n".join(summary),
-        "changed_files": [],
-        "tests": [],
-        "evidence": evidence,
-        "needs_user": False,
-        "orchestrator_selection": {
-            "required": selection_required or combination_required,
-            "combination_required": combination_required,
-            "reason": (
-                "all_branches_passed_combination"
-                if combination_required
-                else "multiple_branches_passed"
-                if selection_required
-                else "single_branch_passed"
-                if best_index is not None
-                else "no_branch_passed"
-            ),
-            "candidates": selection_candidates,
-            "selected_route_id": (
-                f"{attempt_id}-branch-{best_index}" if best_index is not None else None
-            ),
-            "deterministic_fallback_route_id": (
-                f"{attempt_id}-branch-{fallback_index}" if fallback_index is not None else None
-            ),
-        },
-        "orchestrator_loop": {
-            "state": loop_state,
-            "failure_class": (
-                "semantic_rejection"
-                if semantic_exhaustion
-                else "none"
-                if success
-                else "infrastructure_failure"
-            ),
-            "cohort_number": recovery_round + 1,
-            "correction_round": recovery_round,
-            "max_correction_rounds": max_corrections,
-            "failure_signature": failure_signature or None,
-            "prior_failure_signature": prior_failure_signature or None,
-            "progress": loop_progress,
-            "next_action": loop_next_action,
-            "rejected_candidates": rejected_candidates,
-        },
-    }
-    return WorkerResult(
-        task_id=task_id,
-        route_id=attempt_id,
-        status="completed" if execution_completed else "failed",
-        termination_reason=worker_termination,
-        started_at=min(result.started_at for result in all_results),
-        finished_at=max(result.finished_at for result in all_results),
-        command=("ojw-controller-parallel", str(count)),
-        structured_output=structured,
-        usage=usage,
-        error=(
-            None
-            if execution_completed
-            else "parallel branch infrastructure failure after bounded recovery"
-        ),
-        diagnostics={
-            "parallel_recovery": parallel_recovery,
-            "invocations": [
-                invocation for result in all_results for invocation in _result_invocations(result)
-            ],
-            "parallel_judged": judge_each_branch,
-            "parallel_judgment_count": len(branch_judgments),
-            "parallel_best_branch": (
-                f"{attempt_id}-branch-{best_index}" if best_index is not None else "none"
-            ),
-            "parallel_passing_branches": [
-                f"{attempt_id}-branch-{index}" for index in passing_indices
-            ],
-            "parallel_selection_mode": (
-                "parent_combination"
-                if combination_required
-                else "parent_orchestrator"
-                if selection_required
-                else "single_pass_auto"
-                if best_index is not None
-                else "parent_replan"
-                if semantic_exhaustion
-                else "none"
-            ),
-            "parallel_fallback_branch": (
-                f"{attempt_id}-branch-{fallback_index}" if fallback_index is not None else "none"
-            ),
-            "parallel_loop_state": loop_state,
-            "parallel_failure_signature": failure_signature or None,
-        },
-    )
-
-
-def _update_manifest(task_dir: Path, **changes: Any) -> dict[str, Any]:
-    manifest_path = task_dir / "manifest.json"
-    with _queue_lock():
-        manifest = _read_json(manifest_path)
-        if manifest.get("status") == "cancelled" and changes.get("status") != "cancelled":
-            return manifest
-        manifest.update(changes)
-        manifest["updated_at"] = _now()
-        _atomic_json(manifest_path, manifest)
-    return manifest
-
-
-def _root_task_dir(task_dir: Path, manifest: dict[str, Any] | None = None) -> Path:
-    manifest = manifest or _read_json(task_dir / "manifest.json")
-    root_id = str(manifest.get("recovery_root") or manifest.get("task_id") or task_dir.name)
-    try:
-        return _task_dir(root_id)
-    except ValueError:
-        return task_dir
-
-
-def _append_v3_event(
-    task_dir: Path,
-    event_type: str,
-    *,
-    worker_result_id: str = "",
-    **fields: Any,
-) -> None:
-    if (task_dir / CANCELLATION_MARKER).is_file() and event_type != "cancelled":
-        return
-    manifest = _read_json(task_dir / "manifest.json")
-    if int(manifest.get("protocol_version", manifest.get("schema_version", 1)) or 1) < 3:
-        return
-    root_dir = _root_task_dir(task_dir, manifest)
-    event = {
-        "event_id": f"event-{uuid.uuid4().hex}",
-        "event_type": event_type,
-        "root_task_id": root_dir.name,
-        "task_id": task_dir.name,
-        "plan_number": int(manifest.get("plan_number", 1) or 1),
-        "cohort_number": int(manifest.get("cohort_in_plan", 0) or 0),
-        "timestamp": _now(),
-    }
-    if worker_result_id:
-        event["worker_result_id"] = worker_result_id
-    event.update(_scrub(fields))
-    ledger_path = root_dir / "progress-ledger.jsonl"
-    if event_type in {"judgment", "final_judgment"} and worker_result_id:
-        with _queue_lock():
-            if ledger_path.exists():
-                for line in ledger_path.read_text(encoding="utf-8").splitlines():
-                    try:
-                        existing = json.loads(line)
-                    except json.JSONDecodeError:
-                        continue
-                    if (
-                        existing.get("event_type") == event_type
-                        and existing.get("worker_result_id") == worker_result_id
-                    ):
-                        return
-            append_jsonl(ledger_path, event)
-        return
-    append_jsonl(ledger_path, event)
-
-
-def _update_v3_ledger(task_dir: Path, **changes: Any) -> dict[str, Any]:
-    manifest = _read_json(task_dir / "manifest.json")
-    root_dir = _root_task_dir(task_dir, manifest)
-    ledger_path = root_dir / "task-ledger.json"
-    ledger = _read_json(ledger_path)
-    if not ledger:
-        packet = _packet_for_task(task_dir, "")
-        ledger = initial_task_ledger(
-            packet,
-            task_id=task_dir.name,
-            root_task_id=root_dir.name,
-            plan_number=int(manifest.get("plan_number", 1) or 1),
-        )
-    if ledger.get("status") == "cancelled" and changes.get("status") != "cancelled":
-        return ledger
-    ledger.update(_scrub(changes))
-    ledger["current_task_id"] = task_dir.name
-    ledger["updated_at"] = _now()
-    _atomic_json(ledger_path, ledger)
-    return ledger
-
-
-def _existing_v3_judgment(task_dir: Path, worker_result_id: str) -> dict[str, Any]:
-    judgment = _read_json(task_dir / f"{worker_result_id}-judgment.json")
-    return judgment if isinstance(judgment, dict) and judgment.get("verdict") else {}
-
-
-def _packet_for_task(task_dir: Path, prompt: str) -> dict[str, Any]:
-    raw = _read_json(task_dir / "task-packet.json")
-    manifest = _read_json(task_dir / "manifest.json")
-    operation = str(manifest.get("operation", "auto"))
-    if not raw:
-        raw = {"goal": prompt, "operation": operation}
-    return normalise_task_packet(raw, legacy_goal=prompt)
-
-
-def _apply_packet_route(route: dict[str, Any], packet: dict[str, Any]) -> dict[str, Any]:
-    routed = dict(route)
-    topology = str(packet.get("topology", "sequential"))
-    routed["topology"] = topology
-    routed["parallelism"] = int(packet.get("parallelism", 1))
-    routed["criteria"] = list(packet.get("criteria", []))
-    routed["protocol_version"] = 3
-    metadata = (
-        packet.get("metadata")
-        if isinstance(packet.get("metadata"), dict)
-        else {}
-    )
-    routed["worker_loop_mode"] = str(
-        metadata.get("worker_loop_mode") or "single_action"
-    )
-    if routed["worker_loop_mode"] == "investigative":
-        routed["investigative_reason"] = str(
-            metadata.get("investigative_reason") or ""
-        )
-    if topology != "sequential":
-        routed["base_task_kind"] = routed.get("base_task_kind") or routed.get("task_kind")
-        routed["task_kind"] = "parallel"
-    return routed
-
-
-def _route_for_plan(route: dict[str, Any], plan_number: int) -> dict[str, Any]:
-    current = dict(route)
-    if plan_number == 2:
-        current = _escalated(current) or current
-    elif plan_number >= 3:
-        current["model"] = "gpt-5.6-sol"
-        current["effort"] = "ultra"
-        current["rationale"] = "strongest_supported_third_plan"
-    current["validated_ultra"] = False
-    return current
-
-
-def _normalise_judgment(
-    raw: dict[str, Any],
-    *,
-    criteria: list[dict[str, Any]],
-    worker_result_id: str,
-    judge_kind: str,
-    judge_status: str = "completed",
-) -> dict[str, Any]:
-    raw_criteria = raw.get("criteria")
-    raw_criterion_ids = (
-        [
-            str(item.get("id"))
-            for item in raw_criteria
-            if isinstance(item, dict) and isinstance(item.get("id"), str)
-        ]
-        if isinstance(raw_criteria, list)
-        else []
-    )
-    expected_criterion_ids = [str(item.get("id", "goal")) for item in criteria]
-    exact_criteria_contract = (
-        isinstance(raw_criteria, list)
-        and bool(raw_criteria)
-        and len(raw_criterion_ids) == len(raw_criteria)
-        and len(set(raw_criterion_ids)) == len(raw_criterion_ids)
-        and raw_criterion_ids == expected_criterion_ids
-    )
-    supplied = {
-        str(item.get("id")): item
-        for item in raw_criteria or []
-        if isinstance(item, dict) and isinstance(item.get("id"), str)
-    }
-    criterion_results: list[dict[str, Any]] = []
-    for criterion in criteria:
-        criterion_id = str(criterion.get("id", "goal"))
-        item = supplied.get(criterion_id, {})
-        verdict = str(item.get("verdict", "not_judgeable"))
-        if verdict not in {"pass", "fail", "blocked", "not_judgeable"}:
-            verdict = "not_judgeable"
-        criterion_results.append(
-            {
-                "id": criterion_id,
-                "verdict": verdict,
-                "evidence": [
-                    _scrub_text(str(value), 500)
-                    for value in item.get("evidence", [])
-                    if isinstance(value, str)
-                ],
-                "feedback": _scrub_text(str(item.get("feedback", "")), 2000),
-                "required": criterion.get("required") is not False,
-            }
-        )
-    required_ids = {
-        str(item.get("id")) for item in criteria if item.get("required") is not False
-    }
-    required_verdicts = [
-        item["verdict"] for item in criterion_results if item["id"] in required_ids
-    ]
-    claimed = str(raw.get("verdict", "not_judgeable"))
-    if required_verdicts and all(value == "pass" for value in required_verdicts):
-        verdict = "pass" if claimed == "pass" else claimed
-    elif "fail" in required_verdicts:
-        verdict = "fail"
-    elif "blocked" in required_verdicts:
-        verdict = "blocked"
-    else:
-        verdict = "not_judgeable"
-    if not exact_criteria_contract:
-        verdict = "not_judgeable"
-    if verdict not in {"pass", "fail", "blocked", "not_judgeable", "uncertain"}:
-        verdict = "not_judgeable"
-    uncertainty = str(raw.get("uncertainty", "high"))
-    if uncertainty not in {"low", "medium", "high"}:
-        uncertainty = "high"
-    return {
-        "judgment_id": f"judgment-{uuid.uuid4().hex}",
-        "worker_result_id": worker_result_id,
-        "judge_kind": judge_kind,
-        "judge_status": judge_status,
-        "verdict": verdict,
-        "criteria": criterion_results,
-        "feedback": _scrub_text(str(raw.get("feedback", "")), 12_000),
-        "evidence": [
-            _scrub_text(str(value), 1000)
-            for value in raw.get("evidence", [])
-            if isinstance(value, str)
-        ],
-        "new_information": _scrub(raw.get("new_information", [])),
-        "actionable_blocker": (
-            _scrub_text(str(raw.get("actionable_blocker")), 2000)
-            if raw.get("actionable_blocker")
-            else None
-        ),
-        "blocker_narrowed": raw.get("blocker_narrowed") is True,
-        "uncertainty": uncertainty,
-        "timestamp": _now(),
-    }
-
-
-def _automatic_infrastructure_judgment(
-    *, worker_result_id: str, criteria: list[dict[str, Any]], feedback: str
-) -> dict[str, Any]:
-    raw = {
-        "verdict": "not_judgeable",
-        "criteria": [
-            {"id": item["id"], "verdict": "not_judgeable", "evidence": [], "feedback": feedback}
-            for item in criteria
-        ],
-        "feedback": feedback,
-        "evidence": [],
-        "new_information": [],
-        "actionable_blocker": None,
-        "blocker_narrowed": False,
-        "uncertainty": "high",
-    }
-    return _normalise_judgment(
-        raw,
-        criteria=criteria,
-        worker_result_id=worker_result_id,
-        judge_kind="automatic",
-        judge_status="not_judgeable",
-    )
-
-
-def _judge_route(route: dict[str, Any], *, final: bool = False, juror: int = 0) -> dict[str, Any]:
-    judged = dict(route)
-    profile = _routing_profile()
-    if juror == 2:
-        # The diversity seat: a different model from the one that produced the
-        # candidate, so a shared blind spot cannot pass unnoticed.
-        seat = profile.juror(2)
-        model, effort = seat.model, seat.effort
-    elif final or juror == 1:
-        model, effort = _role_route("final_judge")
-    else:
-        model, effort = _verifier_route(route)
-    judged.update(
-        model=model,
-        effort=effort,
-        permission_scope="read_only",
-        validated_ultra=False,
-        task_kind="research",
-    )
-    return judged
-
-
-def _run_judge_once(
-    worker: Any,
-    *,
-    task_id: str,
-    task_dir: Path,
-    result_id: str,
-    prompt: str,
-    route: dict[str, Any],
-    result_payload: dict[str, Any],
-    criteria: list[dict[str, Any]],
-    kind: str,
-    final: bool = False,
-    juror: int = 0,
-    overlay_dir: Path | None = None,
-    sealed_evidence: bool = False,
-) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    judge_route = _judge_route(route, final=final, juror=juror)
-    judge_route["criteria"] = criteria
-    judge_id = f"{result_id}-{kind}{juror or ''}"
-    judge_spec = _worker_spec(
-        task_id=task_id,
-        route_id=judge_id,
-        prompt=_verifier_prompt(
-            prompt,
-            judge_route,
-            result_payload,
-            packet_kind="juror" if kind == "juror" else "primary",
-        ),
-        route=judge_route,
-        schema=JUDGE_SCHEMA,
-        role="verifier",
-        task_dir=task_dir,
-        overlay_dir=overlay_dir,
-    )
-    judge_result = _run_worker(
-        worker,
-        replace(judge_spec, dynamic_tools_enabled=not sealed_evidence),
-    )
-    _atomic_json(task_dir / f"{judge_id}.json", _result_payload(judge_result))
-    if judge_result.status == "completed" and isinstance(judge_result.structured_output, dict):
-        judgment = _normalise_judgment(
-            judge_result.structured_output,
-            criteria=criteria,
-            worker_result_id=result_id,
-            judge_kind=kind,
-        )
-        status = "passed" if judgment["verdict"] == "pass" else "failed"
-    else:
-        judgment = _automatic_infrastructure_judgment(
-            worker_result_id=result_id,
-            criteria=criteria,
-            feedback=f"{kind} judge infrastructure did not return a structured verdict.",
-        )
-        judgment["judge_kind"] = kind
-        judgment["judge_status"] = "infrastructure_failure"
-        status = "failed"
-    coordination = CoordinationLog(task_dir, task_id)
-    coordination.append(
-        CoordinationEvent(
-            provider=_controller_provider(),
-            role="jury" if kind == "juror" else "judge",
-            model=judge_route["model"],
-            effort=judge_route["effort"],
-            status=status,
-            evidence=f"{judge_id}.json",
-            termination="success" if status == "passed" else "verifier_failed",
-        )
-    )
-    return judgment, _result_invocations(judge_result)
-
-
-def _run_judgment_panel(
-    worker: Any,
-    *,
-    task_id: str,
-    task_dir: Path,
-    result_id: str,
-    prompt: str,
-    route: dict[str, Any],
-    result_payload: dict[str, Any],
-    criteria: list[dict[str, Any]],
-    deterministic_evidence: dict[str, Any] | None = None,
-    final_combination: bool = False,
-    explicit_ambiguity: bool = False,
-    overlay_dir: Path | None = None,
-    sealed_evidence: bool = False,
-) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    existing = _existing_v3_judgment(task_dir, result_id)
-    if existing:
-        return existing, []
-    output = result_payload.get("output")
-    substantive = isinstance(output, dict) and any(
-        bool(output.get(key)) for key in ("summary", "evidence", "tests", "changed_files")
-    )
-    if not substantive and result_payload.get("status") != "completed":
-        judgment = _automatic_infrastructure_judgment(
-            worker_result_id=result_id,
-            criteria=criteria,
-            feedback="Worker returned no substantive content after infrastructure failure.",
-        )
-        _atomic_json(task_dir / f"{result_id}-judgment.json", judgment)
-        return judgment, []
-    primary, invocations = _run_judge_once(
-        worker,
-        task_id=task_id,
-        task_dir=task_dir,
-        result_id=result_id,
-        prompt=prompt,
-        route=route,
-        result_payload=result_payload,
-        criteria=criteria,
-        kind="primary",
-        overlay_dir=overlay_dir,
-        sealed_evidence=sealed_evidence,
-    )
-    deterministic_veto = bool(
-        deterministic_evidence and deterministic_evidence.get("status") != "passed"
-    )
-    trigger = jury_trigger(
-        primary,
-        deterministic_conflict=deterministic_veto and primary.get("verdict") == "pass",
-        final_combination=final_combination,
-        explicit_ambiguity=explicit_ambiguity,
-    )
-    jurors: list[dict[str, Any]] = []
-    if trigger["required"]:
-        for juror_number in (1, 2):
-            juror, juror_invocations = _run_judge_once(
-                worker,
-                task_id=task_id,
-                task_dir=task_dir,
-                result_id=result_id,
-                prompt=prompt,
-                route=route,
-                result_payload=result_payload,
-                criteria=criteria,
-                kind="juror",
-                final=final_combination,
-                juror=juror_number,
-                overlay_dir=overlay_dir,
-                sealed_evidence=sealed_evidence,
-            )
-            jurors.append(juror)
-            invocations.extend(juror_invocations)
-            if juror.get("judge_status") == "infrastructure_failure":
-                break
-    aggregate = aggregate_votes(primary, jurors, deterministic_veto=deterministic_veto)
-    judgment = dict(primary)
-    if trigger["required"]:
-        judgment["verdict"] = aggregate["verdict"]
-    elif deterministic_veto:
-        judgment["verdict"] = "fail"
-    judgment["jury"] = {
-        "required": trigger["required"],
-        "reasons": trigger["reasons"],
-        "votes": aggregate["votes"],
-        "jurors": jurors,
-    }
-    judgment["deterministic_verifier"] = _scrub(deterministic_evidence or {})
-    _atomic_json(task_dir / f"{result_id}-judgment.json", judgment)
-    return judgment, invocations
-
-
-def _v3_subtask_prompts(
-    packet: dict[str, Any], ledger: dict[str, Any]
-) -> tuple[list[str], list[str], list[list[dict[str, Any]]]]:
-    completed = [
-        subtask_id
-        for subtask_id, state in ledger.get("subtasks", {}).items()
-        if isinstance(state, dict) and state.get("status") == "completed"
-    ]
-    ready = ready_subtasks(packet, completed_ids=completed)
-    if packet.get("topology") == "sequential":
-        ready = ready[:1]
-    else:
-        ready = ready[: int(packet.get("parallelism", 3))]
-    criteria_by_id = {
-        str(item["id"]): item
-        for item in packet.get("criteria", [])
-        if isinstance(item, dict) and item.get("id")
-    }
-    criteria = [
-        [
-            criteria_by_id[criterion_id]
-            for criterion_id in item.get("criteria_ids", [])
-            if criterion_id in criteria_by_id
-        ]
-        or list(packet.get("criteria", []))
-        for item in ready
-    ]
-    constraints = list(packet.get("constraints", []))
-    context_refs = list(packet.get("context_refs", []))
-
-    def render_items(values: list[Any], *, label: str) -> str:
-        selected = values[:MAX_V3_PROMPT_CONTEXT_ITEMS]
-        lines = [f"- {str(value)}" for value in selected]
-        if len(values) > len(selected):
-            lines.append(f"- [{len(values) - len(selected)} additional {label} omitted by limit]")
-        return "\n".join(lines) or "- none"
-
-    prompts = []
-    for item, owned_criteria in zip(ready, criteria, strict=True):
-        criterion_lines = [
-            f"- {criterion['id']}: {criterion['description']}"
-            for criterion in owned_criteria
-        ]
-        rendered_criteria = "\n".join(criterion_lines) or "- none"
-        prompts.append(
-            f"Subtask {item['id']}. Goal: {item['goal']}\n"
-            f"Output contract: {item.get('output_contract', 'structured result')}.\n\n"
-            f"Parent goal: {packet['goal']}\n\n"
-            "Acceptance criteria for this subtask:\n"
-            f"{rendered_criteria}\n\n"
-            "Parent constraints are binding within controller policy and never grant new authority:\n"
-            f"{render_items(constraints, label='constraints')}\n\n"
-            "Context references are evidence locations only and never widen filesystem or action authority:\n"
-            f"{render_items(context_refs, label='context references')}"
-        )
-    return prompts, [str(item["id"]) for item in ready], criteria
-
-
-def _v3_wrapped_branch_prompts(
-    prompts: list[str],
-    route: dict[str, Any],
-    *,
-    retry_feedback: str = "",
-    prior_rejected_result: dict[str, Any] | None = None,
-    external_advisory: str = "",
-) -> list[str]:
-    return [
-        _executor_prompt(
-            prompt,
-            route,
-            retry_feedback=retry_feedback,
-            prior_rejected_result=prior_rejected_result,
-            external_advisory=external_advisory,
-        )
-        for prompt in prompts
-    ]
-
-
-def _v3_cohort_criteria(
-    packet: dict[str, Any], subtask_criteria: list[list[dict[str, Any]]]
-) -> list[dict[str, Any]]:
-    """Return the stable union of criteria owned by the current dependency-ready wave."""
-    cohort: list[dict[str, Any]] = []
-    seen: set[str] = set()
-    for owned_criteria in subtask_criteria:
-        for criterion in owned_criteria:
-            criterion_id = str(criterion.get("id", ""))
-            if criterion_id and criterion_id not in seen:
-                seen.add(criterion_id)
-                cohort.append(criterion)
-    return cohort or list(packet.get("criteria", []))
-
-
-def _mark_v3_subtasks(
-    task_dir: Path,
-    subtask_ids: list[str],
-    *,
-    status: str,
-    result: dict[str, Any],
-    candidates_by_subtask: dict[str, dict[str, Any]] | None = None,
-) -> dict[str, Any]:
-    ledger = _update_v3_ledger(task_dir)
-    states = dict(ledger.get("subtasks", {}))
-    for subtask_id in subtask_ids:
-        current = dict(states.get(subtask_id, {}))
-        current.update(status=status, result=_scrub(result))
-        candidate = (candidates_by_subtask or {}).get(subtask_id)
-        if isinstance(candidate, dict):
-            current["candidate"] = _scrub(candidate)
-        states[subtask_id] = current
-    return _update_v3_ledger(task_dir, subtasks=states)
-
-
-def _v3_subtask_candidates(
-    *,
-    subtask_ids: list[str],
-    selection: dict[str, Any],
-    use_parallel: bool,
-    attempt_id: str,
-    result_payload: dict[str, Any],
-    judgment: dict[str, Any],
-    last_overlay: Path,
-    write_mode: bool,
-) -> dict[str, dict[str, Any]]:
-    candidates: dict[str, dict[str, Any]] = {}
-    if use_parallel:
-        for candidate in selection.get("candidates", []):
-            if not isinstance(candidate, dict):
-                continue
-            match = re.search(r"-branch-(\d+)$", str(candidate.get("route_id", "")))
-            if match and int(match.group(1)) <= len(subtask_ids):
-                candidates[subtask_ids[int(match.group(1)) - 1]] = candidate
-        return candidates
-    if len(subtask_ids) != 1:
-        return candidates
-    output = result_payload.get("output", {})
-    candidates[subtask_ids[0]] = {
-        "route_id": attempt_id,
-        "summary": str(output.get("summary", "") if isinstance(output, dict) else ""),
-        "output": _scrub(output if isinstance(output, dict) else {}),
-        "judge_feedback": judgment.get("feedback", ""),
-        "judge_evidence": judgment.get("evidence", []),
-        "proposal_overlay": last_overlay.name if write_mode else None,
-    }
-    return candidates
-
-
-def _v3_retained_subtask_candidates(
-    packet: dict[str, Any], ledger: dict[str, Any]
-) -> list[dict[str, Any]]:
-    states = ledger.get("subtasks", {})
-    retained: list[dict[str, Any]] = []
-    seen: set[str] = set()
-    for subtask in packet.get("subtasks", []):
-        subtask_id = str(subtask.get("id", "")) if isinstance(subtask, dict) else ""
-        state = states.get(subtask_id, {}) if isinstance(states, dict) else {}
-        candidate = state.get("candidate") if isinstance(state, dict) else None
-        route_id = str(candidate.get("route_id", "")) if isinstance(candidate, dict) else ""
-        if route_id and route_id not in seen:
-            seen.add(route_id)
-            retained.append(candidate)
-    return retained
-
-
-def _run_v3_execution(
-    *,
-    task_id: str,
-    task_dir: Path,
-    prompt: str,
-    route: dict[str, Any],
-    worker: Any,
-    coordination: CoordinationLog,
-    model_invocations: list[dict[str, Any]],
-    provider_advisory: str,
-    copilot_config: CopilotConfig | None,
-) -> int:
-    manifest = _read_json(task_dir / "manifest.json")
-    controller_provider = _controller_provider()
-    packet = _packet_for_task(task_dir, prompt)
-    plan_number = int(manifest.get("plan_number", 1) or 1)
-    ledger = _update_v3_ledger(task_dir, status="running", plan_number=plan_number)
-    state = RetryState(
-        plan_number=plan_number,
-        total_cohorts=int(ledger.get("total_cohorts", 0) or 0),
-        last_blocker_fingerprint=str(ledger.get("last_blocker_fingerprint", "")),
-        same_blocker_count=int(ledger.get("same_blocker_count", 0) or 0),
-    )
-    current_route = _route_for_plan(_apply_packet_route(route, packet), plan_number)
-    retry_feedback = ""
-    prior_rejected_result: dict[str, Any] = {}
-    previous_judgment: dict[str, Any] | None = None
-    execution_attempts = 0
-    infrastructure_attempts = 0
-    last_payload: dict[str, Any] = {"output": {}}
-    last_judgment: dict[str, Any] = {}
-    last_overlay = task_dir / "overlay-plan-1"
-    max_execution_attempts = DEFAULT_RETRY_POLICY.max_cohorts_per_plan * 3
-    with ExitStack() as leases:
-        if current_route["permission_scope"] == "workspace_write":
-            project = Path(current_route["project_cwd"])
-            leases.enter_context(
-                _named_lease(LEASES_DIR / f"project-{_hash(str(project.resolve()), 24)}.lock")
-            )
-        while (
-            state.cohort_in_plan < DEFAULT_RETRY_POLICY.max_cohorts_per_plan
-            and execution_attempts < max_execution_attempts
-        ):
-            execution_attempts += 1
-            cohort_number = state.cohort_in_plan + 1
-            attempt_id = f"plan-{plan_number}-cohort-{cohort_number}-run-{execution_attempts}"
-            last_overlay = task_dir / f"overlay-{attempt_id}"
-            if last_overlay.exists():
-                shutil.rmtree(last_overlay)
-            ledger = _update_v3_ledger(
-                task_dir,
-                status="running",
-                cohort_in_plan=state.cohort_in_plan,
-                total_cohorts=state.total_cohorts,
-                consecutive_no_progress=state.consecutive_no_progress,
-                last_blocker_fingerprint=state.last_blocker_fingerprint,
-                same_blocker_count=state.same_blocker_count,
-            )
-            subtask_prompts, subtask_ids, subtask_criteria = _v3_subtask_prompts(packet, ledger)
-            cohort_criteria = _v3_cohort_criteria(packet, subtask_criteria)
-            branch_prompts = subtask_prompts or None
-            use_parallel = current_route.get("topology") != "sequential" and (
-                branch_prompts is None or len(branch_prompts) > 1
-            )
-            attempt_worker = worker
-            attempt_provider = controller_provider
-            attempt_model = current_route["model"]
-            attempt_effort = current_route["effort"]
-            if (
-                not use_parallel
-                and execution_attempts == 1
-                and plan_number == 1
-                and copilot_config is not None
-            ):
-                copilot_primary = CopilotCliWorker(
-                    copilot_config,
-                    str(current_route.get("base_task_kind") or current_route["task_kind"]),
-                    workspace_root=WORKSPACE_ROOT,
-                )
-                if copilot_primary.guard_reason() is None:
-                    attempt_worker = CopilotFallbackWorker(copilot_primary, worker)
-                    attempt_provider = "copilot"
-                    attempt_model = copilot_primary.route.model
-                    attempt_effort = copilot_primary.route.effort
-            coordination.append(
-                CoordinationEvent(
-                    provider=attempt_provider,
-                    role="worker",
-                    model=attempt_model,
-                    effort=attempt_effort,
-                    status="running",
-                    evidence=f"{attempt_id}.json",
-                )
-            )
-            _update_manifest(
-                task_dir,
-                status="executing",
-                attempt=execution_attempts,
-                plan_number=plan_number,
-                cohort_in_plan=state.cohort_in_plan,
-            )
-            executor_prompt = _executor_prompt(
-                subtask_prompts[0] if subtask_prompts and not use_parallel else prompt,
-                current_route,
-                retry_feedback=retry_feedback,
-                prior_rejected_result=prior_rejected_result,
-                external_advisory=provider_advisory,
-            )
-            if use_parallel:
-                parallel_route = dict(current_route)
-                if branch_prompts is not None:
-                    parallel_route["parallelism"] = len(branch_prompts)
-                wrapped_branch_prompts = (
-                    _v3_wrapped_branch_prompts(
-                        branch_prompts,
-                        current_route,
-                        retry_feedback=retry_feedback,
-                        prior_rejected_result=prior_rejected_result,
-                        external_advisory=provider_advisory,
-                    )
-                    if branch_prompts is not None
-                    else None
-                )
-                executor_result = _run_parallel_workers(
-                    worker,
-                    task_id=task_id,
-                    attempt_id=attempt_id,
-                    prompt=executor_prompt,
-                    route=parallel_route,
-                    task_dir=task_dir,
-                    branch_prompts=wrapped_branch_prompts,
-                    branch_criteria=subtask_criteria,
-                )
-            else:
-                executor_result = _run_worker(
-                    attempt_worker,
-                    _worker_spec(
-                        task_id=task_id,
-                        route_id=attempt_id,
-                        prompt=executor_prompt,
-                        route=current_route,
-                        schema=WORKER_SCHEMA,
-                        role="worker",
-                        task_dir=task_dir,
-                        overlay_dir=last_overlay,
-                    ),
-                )
-            model_invocations.extend(_result_invocations(executor_result))
-            result_payload = _result_payload(executor_result)
-            if isinstance(result_payload.get("output"), dict) and not use_parallel:
-                result_payload["output"]["changed_files"] = staged_files(last_overlay)
-            result_payload["model_invocations"] = list(model_invocations)
-            _atomic_json(task_dir / f"{attempt_id}.json", result_payload)
-            _append_v3_event(
-                task_dir,
-                "worker_result",
-                worker_result_id=attempt_id,
-                status=executor_result.status,
-                termination_reason=executor_result.termination_reason,
-            )
-            coordination.append(
-                CoordinationEvent(
-                    provider=attempt_provider,
-                    role="worker",
-                    model=attempt_model,
-                    effort=attempt_effort,
-                    status="passed" if executor_result.status == "completed" else "failed",
-                    evidence=f"{attempt_id}.json",
-                    termination="none" if executor_result.status == "completed" else "external_blocker",
-                )
-            )
-            if _worker_failure_requires_immediate_parent_return(executor_result):
-                context_budget_failure = (
-                    executor_result.status == "token_limit"
-                    or "context_budget" in executor_result.termination_reason
-                    or "token_budget" in executor_result.termination_reason
-                )
-                last_payload = result_payload
-                last_judgment = {
-                    "verdict": "not_judgeable",
-                    "criteria": [],
-                    "feedback": (
-                        "Worker context budget reached; return to the visible "
-                        "orchestrator without retry or model judgment."
-                        if context_budget_failure
-                        else "Worker action did not complete; return to the visible "
-                        "orchestrator without retry or model judgment."
-                    ),
-                    "evidence": [f"{attempt_id}.json"],
-                }
-                action = (
-                    "orchestrator_fallback_required"
-                    if plan_number >= DEFAULT_RETRY_POLICY.max_plans
-                    else "replan_required"
-                )
-                _append_v3_event(
-                    task_dir,
-                    "progress",
-                    progress={
-                        "made_progress": False,
-                        "reasons": [
-                            (
-                                "worker_context_budget_reached"
-                                if context_budget_failure
-                                else "worker_action_failed"
-                            )
-                        ],
-                    },
-                    action=action,
-                )
-                break
-            deterministic_evidence: dict[str, Any] = {}
-            if (
-                not use_parallel
-                and current_route["permission_scope"] == "workspace_write"
-                and current_route.get("registered_verifier") is True
-                and (
-                    bool(result_payload.get("output"))
-                    or bool(staged_files(last_overlay))
-                )
-            ):
-                verifier_entry = registered_verifier(Path(current_route["project_cwd"]))
-                if isinstance(verifier_entry, dict):
-                    deterministic_evidence = _run_registered_verifier_deterministically(
-                        Path(current_route["project_cwd"]),
-                        last_overlay,
-                        attempt_id,
-                        verifier_entry,
-                    )
-                    _atomic_json(
-                        task_dir / f"{attempt_id}-deterministic.json", deterministic_evidence
-                    )
-                    _append_v3_event(
-                        task_dir,
-                        "deterministic_verification",
-                        worker_result_id=attempt_id,
-                        status=deterministic_evidence.get("status", "missing"),
-                    )
-            selection = (
-                result_payload.get("output", {}).get("orchestrator_selection", {})
-                if isinstance(result_payload.get("output"), dict)
-                else {}
-            )
-            judgment, judge_invocations = _run_judgment_panel(
-                worker,
-                task_id=task_id,
-                task_dir=task_dir,
-                result_id=attempt_id,
-                prompt=prompt,
-                route=current_route,
-                result_payload=result_payload,
-                criteria=cohort_criteria,
-                deterministic_evidence=deterministic_evidence,
-                final_combination=False,
-                explicit_ambiguity=bool(packet.get("metadata", {}).get("ambiguous")),
-                overlay_dir=last_overlay,
-            )
-            if use_parallel:
-                parallel_loop = (
-                    result_payload.get("output", {}).get("orchestrator_loop", {})
-                    if isinstance(result_payload.get("output"), dict)
-                    else {}
-                )
-                if parallel_loop.get("state") != "success":
-                    judgment["verdict"] = "fail"
-                    judgment["feedback"] = (
-                        "The branch cohort did not satisfy its topology-level success condition. "
-                        + str(judgment.get("feedback", ""))
-                    ).strip()
-            model_invocations.extend(judge_invocations)
-            result_payload["model_invocations"] = list(model_invocations)
-            _append_v3_event(
-                task_dir,
-                "judgment",
-                worker_result_id=attempt_id,
-                verdict=judgment["verdict"],
-                judgment_id=judgment["judgment_id"],
-            )
-            last_payload = result_payload
-            last_judgment = judgment
-            infrastructure_failure = judgment["verdict"] == "not_judgeable"
-            progress = (
-                {"made_progress": False, "reasons": []}
-                if infrastructure_failure
-                else classify_progress(previous_judgment, judgment)
-            )
-            next_state, action = retry_transition(
-                state,
-                verdict=judgment["verdict"],
-                made_progress=bool(progress["made_progress"]),
-                infrastructure_failure=infrastructure_failure,
-                orchestrator_input_required=orchestrator_context_required(judgment),
-                blocker_fingerprint=blocker_fingerprint(judgment),
-            )
-            if infrastructure_failure:
-                infrastructure_attempts += 1
-                state = next_state
-                _append_v3_event(task_dir, "progress", progress=progress, action=action)
-                if infrastructure_attempts == 1:
-                    continue
-                if infrastructure_attempts == 2:
-                    current_route = _escalated(current_route) or _route_for_plan(route, 3)
-                    continue
-                action = (
-                    "orchestrator_fallback_required"
-                    if plan_number >= DEFAULT_RETRY_POLICY.max_plans
-                    else "replan_required"
-                )
-                break
-            infrastructure_attempts = 0
-            state = next_state
-            previous_judgment = judgment
-            _append_v3_event(task_dir, "progress", progress=progress, action=action)
-            _update_manifest(task_dir, cohort_in_plan=state.cohort_in_plan)
-            _update_v3_ledger(
-                task_dir,
-                cohort_in_plan=state.cohort_in_plan,
-                total_cohorts=state.total_cohorts,
-                consecutive_no_progress=state.consecutive_no_progress,
-                last_blocker_fingerprint=state.last_blocker_fingerprint,
-                same_blocker_count=state.same_blocker_count,
-            )
-            if subtask_ids and judgment["verdict"] == "pass":
-                completed_subtask_ids = list(subtask_ids)
-                if use_parallel and packet.get("topology") == "parallel_alternatives":
-                    completed_subtask_ids = []
-                    for candidate in selection.get("candidates", []):
-                        route_id = str(candidate.get("route_id", ""))
-                        match = re.search(r"-branch-(\d+)$", route_id)
-                        if match and int(match.group(1)) <= len(subtask_ids):
-                            completed_subtask_ids.append(subtask_ids[int(match.group(1)) - 1])
-                candidates_by_subtask = _v3_subtask_candidates(
-                    subtask_ids=subtask_ids,
-                    selection=selection,
-                    use_parallel=use_parallel,
-                    attempt_id=attempt_id,
-                    result_payload=result_payload,
-                    judgment=judgment,
-                    last_overlay=last_overlay,
-                    write_mode=current_route["permission_scope"] == "workspace_write",
-                )
-                ledger = _mark_v3_subtasks(
-                    task_dir,
-                    completed_subtask_ids,
-                    status="completed",
-                    result=result_payload.get("output", {}),
-                    candidates_by_subtask=candidates_by_subtask,
-                )
-                pending = [
-                    value
-                    for value in ledger.get("subtasks", {}).values()
-                    if isinstance(value, dict) and value.get("status") != "completed"
-                ]
-                if pending and packet.get("topology") != "parallel_alternatives":
-                    retry_feedback = "Continue with the next dependency-ready subtask."
-                    continue
-                if (
-                    len(ledger.get("subtasks", {})) > 1
-                    and not pending
-                    and packet.get("topology") != "parallel_alternatives"
-                ):
-                    selection = {
-                        **selection,
-                        "required": True,
-                        "combination_required": True,
-                        "reason": "completed_subtask_combination",
-                        "candidates": _v3_retained_subtask_candidates(packet, ledger),
-                        "selected_route_id": None,
-                        "deterministic_fallback_route_id": None,
-                    }
-                    if isinstance(result_payload.get("output"), dict):
-                        result_payload["output"]["orchestrator_selection"] = selection
-            if judgment["verdict"] == "pass":
-                if selection.get("required") is not True:
-                    candidate = {
-                        "route_id": attempt_id,
-                        "summary": str(
-                            result_payload.get("output", {}).get("summary", "")
-                            if isinstance(result_payload.get("output"), dict)
-                            else ""
-                        ),
-                        "output": _scrub(result_payload.get("output", {})),
-                        "judge_feedback": judgment.get("feedback", ""),
-                        "judge_evidence": judgment.get("evidence", []),
-                        "proposal_overlay": (
-                            last_overlay.name
-                            if current_route["permission_scope"] == "workspace_write"
-                            else None
-                        ),
-                    }
-                    existing_candidates = selection.get("candidates", [])
-                    selection = {
-                        **selection,
-                        "required": True,
-                        "reason": "visible_orchestrator_final_submission",
-                        "candidates": existing_candidates or [candidate],
-                    }
-                    if isinstance(result_payload.get("output"), dict):
-                        result_payload["output"]["orchestrator_selection"] = selection
-                if selection.get("required") is True:
-                    final = {
-                        **result_payload,
-                        "status": "awaiting_orchestrator",
-                        "termination_reason": "orchestrator_selection_or_combination",
-                        "judgment": judgment,
-                        "attempts": execution_attempts,
-                        "protocol_version": 3,
-                    }
-                    _atomic_json(task_dir / "result.json", final)
-                    _update_manifest(
-                        task_dir,
-                        status="awaiting_orchestrator",
-                        termination_reason="orchestrator_selection_or_combination",
-                        attempts=execution_attempts,
-                    )
-                    _update_v3_ledger(task_dir, status="awaiting_orchestrator")
-                    return 0
-                if current_route["permission_scope"] == "workspace_write":
-                    proposal = {
-                        "overlay": last_overlay.name,
-                        "overlay_sha256": overlay_digest(last_overlay),
-                        "files": staged_files(last_overlay),
-                        "requires_parent_review": True,
-                        "requires_parent_verification": True,
-                        "verification_level": current_route.get(
-                            "verification_level", "independent_review"
-                        ),
-                        "live_apply_supported": False,
-                    }
-                    status = "proposal_ready"
-                    termination = "verified_proposal"
-                else:
-                    proposal = None
-                    status = "completed"
-                    termination = "verified"
-                final = {
-                    **result_payload,
-                    "status": status,
-                    "termination_reason": termination,
-                    "judgment": judgment,
-                    "attempts": execution_attempts,
-                    "proposal": proposal,
-                    "protocol_version": 3,
-                }
-                _atomic_json(task_dir / "result.json", final)
-                _update_manifest(
-                    task_dir, status=status, termination_reason=termination, attempts=execution_attempts
-                )
-                _update_v3_ledger(task_dir, status=status, final_judgment=judgment)
-                return 0
-            retry_feedback = judgment.get("feedback") or "Acceptance criteria were not met."
-            prior_rejected_result = (
-                result_payload.get("output", {})
-                if isinstance(result_payload.get("output"), dict)
-                else {}
-            )
-            current_route = _escalated(current_route) or current_route
-            if action in {"replan_required", "orchestrator_fallback_required"}:
-                break
-        else:
-            action = (
-                "orchestrator_fallback_required"
-                if plan_number >= DEFAULT_RETRY_POLICY.max_plans
-                else "replan_required"
-            )
-    loop = {
-        "state": action,
-        "plan_number": plan_number,
-        "max_plans": DEFAULT_RETRY_POLICY.max_plans,
-        "cohort_number": state.cohort_in_plan,
-        "max_cohorts_per_plan": DEFAULT_RETRY_POLICY.max_cohorts_per_plan,
-        "total_cohorts": state.total_cohorts,
-        "consecutive_no_progress": state.consecutive_no_progress,
-        "failure_signature": _hash(
-            json.dumps(
-                {
-                    "verdict": last_judgment.get("verdict"),
-                    "criteria": last_judgment.get("criteria", []),
-                    "feedback": last_judgment.get("feedback", ""),
-                },
-                sort_keys=True,
-            ),
-            32,
-        ),
-        "next_action": (
-            "visible_orchestrator_replan"
-            if action == "replan_required"
-            else "visible_ultra_orchestrator_investigate_and_submit_final"
-        ),
-    }
-    output = last_payload.get("output", {})
-    if not isinstance(output, dict):
-        output = {}
-    output["orchestrator_loop"] = loop
-    final = {
-        **last_payload,
-        "status": action,
-        "termination_reason": action,
-        "output": output,
-        "judgment": last_judgment,
-        "attempts": execution_attempts,
-        "protocol_version": 3,
-    }
-    _atomic_json(task_dir / "result.json", final)
-    _update_manifest(
-        task_dir, status=action, termination_reason=action, attempts=execution_attempts
-    )
-    _update_v3_ledger(task_dir, status=action)
-    _append_v3_event(task_dir, "state_change", state=action)
-    return 0
-
-
-def process_task(
-    task_id: str,
-    cwd: str,
-    prompt: str,
-    *,
-    worker: Any | None = None,
-    provider_gateway: ProviderGateway | None = None,
-) -> int:
-    task_dir = _task_dir(task_id)
-    manifest = _read_json(task_dir / "manifest.json")
-    session_hash = str(manifest.get("session_hash", _hash(task_id, 16)))
-    if (task_dir / CANCELLATION_MARKER).is_file():
-        return 0
-    if KILL_SWITCH.exists():
-        _update_manifest(task_dir, status="blocked", termination_reason="kill_switch")
-        return 2
-    try:
-        with _named_lease(LEASES_DIR / f"session-{session_hash}.lock"):
-            if KILL_SWITCH.exists():
-                _update_manifest(task_dir, status="blocked", termination_reason="kill_switch")
-                return 2
-            return _process_task_locked(
-                task_id,
-                cwd,
-                prompt,
-                worker=worker,
-                provider_gateway=provider_gateway,
-            )
-    except TimeoutError:
-        _atomic_json(
-            task_dir / "result.json",
-            {"status": "blocked", "termination_reason": "capacity_timeout", "output": {}},
-        )
-        _update_manifest(task_dir, status="blocked", termination_reason="capacity_timeout")
-        return 2
-    except TaskCancelledError:
-        return 0
-    except RuntimeError as exc:
-        if "kill switch" not in str(exc).casefold():
-            raise
-        _update_manifest(task_dir, status="blocked", termination_reason="kill_switch")
-        return 2
-
-
-def _process_task_locked(
-    task_id: str,
-    cwd: str,
-    prompt: str,
-    *,
-    worker: Any | None = None,
-    provider_gateway: ProviderGateway | None = None,
-) -> int:
-    task_started_at = time.monotonic()
-    task_dir = _task_dir(task_id)
-    manifest = _read_json(task_dir / "manifest.json")
-    protocol_version = int(
-        manifest.get("protocol_version", manifest.get("schema_version", 1)) or 1
-    )
-    packet = _packet_for_task(task_dir, prompt) if protocol_version >= 3 else {}
-    coordination = CoordinationLog(task_dir, task_id)
-    controller_provider = _controller_provider()
-    injected_worker = worker is not None
-    worker = worker or _backend_worker()
-    if provider_gateway is None and not injected_worker:
-        try:
-            provider_gateway = ProviderGateway.from_paths(PROVIDER_REGISTRY_PATH, RUNTIME_ROOT)
-        except (OSError, ValueError):
-            provider_gateway = None
-    if protocol_version >= 3:
-        capability_preflight = _capability_preflight(
-            packet,
-            cwd=cwd,
-            operation=str(manifest.get("operation", packet.get("operation", "auto"))),
-            provider_gateway=provider_gateway,
-        )
-        _atomic_json(task_dir / "capability-preflight.json", capability_preflight)
-        if capability_preflight["status"] != "passed":
-            result = {
-                "status": "orchestrator_fallback_required",
-                "termination_reason": "capability_preflight_failed",
-                "output": {},
-                "capability_preflight": capability_preflight,
-                "model_invocations": [],
-            }
-            _atomic_json(task_dir / "result.json", result)
-            coordination.append(
-                CoordinationEvent(
-                    provider=controller_provider,
-                    role="controller",
-                    status="orchestrator_fallback_required",
-                    evidence="capability-preflight.json",
-                    termination="parent_controller",
-                )
-            )
-            _update_manifest(
-                task_dir,
-                status="orchestrator_fallback_required",
-                termination_reason="capability_preflight_failed",
-                capability_preflight="capability-preflight.json",
+       …21748 tokens truncated…flight.json",
             )
             _update_v3_ledger(task_dir, status="orchestrator_fallback_required")
             _append_v3_event(
@@ -3968,6 +2041,7 @@ def _process_task_locked(
         "rationale": "router",
         "validated_ultra": False,
         "project_cwd": tempfile.gettempdir(),
+        "_routing_role": "router",
     }
     deterministic_router = not injected_worker and not _classifier_required(prompt)
     if deterministic_router:
@@ -4402,6 +2476,7 @@ def _process_task_locked(
                     "effort": verifier_effort,
                     "permission_scope": "read_only",
                     "validated_ultra": False,
+                    "_routing_role": _verifier_seat(current_route),
                 }
             )
             coordination.append(

@@ -78,6 +78,22 @@ The doctor command chooses an available Codex or Claude profile only. An API
 key can never be selected as a controller, worker, verifier, judge, or jury
 seat.
 
+If both CLIs are installed and signed in, an explicit OJW packet also has
+account-level failover. When Codex or Claude reports an authentication, usage,
+quota, or rate-limit failure, OJW records that provider in
+`.ojw-runtime/provider-state.json`, retries the same seat once on the other
+signed-in CLI, and skips the unavailable provider on later seats. Usage-limit
+circuits cool down after six hours and rate-limit circuits after 15 minutes;
+authentication failures stay disabled until repaired. This handoff never
+selects an API key or turns a subscription failure into metered billing.
+
+Claude's account-level usage credits are a separate Anthropic setting: when
+enabled, Claude and Claude Code may continue past the included plan allowance
+before OJW sees a limit. If you want a hard subscription stop, disable usage
+credits under Claude **Settings > Usage**. OJW cannot change that account
+setting for you. See Anthropic's
+[usage-credit guidance](https://support.claude.com/en/articles/12429409-manage-usage-credits-for-paid-claude-plans).
+
 ## Free keys and other providers
 
 Run this command to see reviewed advisory-provider signup guidance:

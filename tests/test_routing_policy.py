@@ -110,6 +110,11 @@ def test_both_profiles_are_available() -> None:
     assert _policy().available_profiles == ("claude", "codex")
 
 
+def test_failover_order_starts_with_the_selected_profile() -> None:
+    assert _policy("codex").failover_profile_names() == ("codex", "claude")
+    assert _policy("claude").failover_profile_names() == ("claude", "codex")
+
+
 # ---- the Claude profile --------------------------------------------------
 
 

@@ -242,15 +242,19 @@ class RoutingProfile:
         return Route(route.model, self.normalize_effort(route.effort))
 
     def role_route(self, role: str, *, today: date | None = None) -> Route:
+        resolved = self.base_role_route(role)
+        if role in self._window_roles() and self.window_active(today):
+            return self.window_route(resolved, role=role)
+        return resolved
+
+    def base_role_route(self, role: str) -> Route:
+        """Return the ordinary CLI route for a role, ignoring paid windows."""
         route = self._roles.get(role)
         if route is None:
             legacy = _LEGACY_ROLES.get(role)
             route = Route(*legacy) if legacy else self.route_for("implementation")
         subordinate = role != "orchestrator"
-        resolved = Route(route.model, self.normalize_effort(route.effort, subordinate=subordinate))
-        if role in self._window_roles() and self.window_active(today):
-            return self.window_route(resolved, role=role)
-        return resolved
+        return Route(route.model, self.normalize_effort(route.effort, subordinate=subordinate))
 
     def jury(self, size: int = 3, *, today: date | None = None) -> tuple[Route, ...]:
         """Ordered jurors for this profile.
@@ -334,6 +338,11 @@ class RoutingPolicy:
             )
         self.profile = RoutingProfile(self.profile_name, raw_profile, today=self._today)
 
+        failover = self._raw.get("provider_failover")
+        self.provider_failover: dict[str, Any] = (
+            dict(failover) if isinstance(failover, Mapping) else {}
+        )
+
     @classmethod
     def load(
         cls,
@@ -393,6 +402,24 @@ class RoutingPolicy:
     @property
     def available_profiles(self) -> tuple[str, ...]:
         return tuple(sorted(str(name) for name in self._profiles))
+
+    @property
+    def failover_enabled(self) -> bool:
+        return self.provider_failover.get("enabled") is True
+
+    def profile_for(self, name: str) -> RoutingProfile:
+        raw = self._profiles.get(name)
+        if not isinstance(raw, Mapping):
+            raise UnknownProfileError(f"routing profile {name!r} is not defined")
+        return RoutingProfile(name, raw, today=self._today)
+
+    def failover_profile_names(self) -> tuple[str, ...]:
+        """Return the selected profile first, then its unique fallbacks."""
+        configured = self.provider_failover.get("profiles")
+        names = [self.profile_name]
+        if isinstance(configured, list):
+            names.extend(name for name in configured if isinstance(name, str))
+        return tuple(dict.fromkeys(name for name in names if name in self._profiles))
 
     @property
     def orchestration(self) -> dict[str, Any]:
