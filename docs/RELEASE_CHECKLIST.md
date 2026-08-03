@@ -7,8 +7,6 @@ python3 -m pytest -q
 python3 -m ruff check .
 git diff --check
 python3 -m scripts.community doctor --human
-python3 -m scripts.community mode status
-python3 -m scripts.community compare status
 ```
 
 Also verify that no tracked file contains a credential, private handoff,

@@ -1,30 +1,24 @@
-# OJW Swarm community quick start
+# OJW Swarm quick start
 
-OJW is optional. You can clone and inspect this repository without changing
-your normal Codex or Claude Code workflow, adding an API key, or enabling a
-provider. OJW starts **off** and only runs after you explicitly enable it for
-this checkout.
+OJW is ready to coordinate work as soon as this checkout is installed. It
+keeps the main goal with your Codex or Claude Code session and brings in
+workers, verifiers, and judges when a task benefits from them.
 
 ## Before you start
 
 - Python 3.10 or newer.
-- One signed-in control CLI: Codex or Claude Code. An API key is **not**
-  needed for this.
-- macOS supports the full isolated proposal-verifier path. Linux and other
-  non-macOS systems should start with read-only packets because proposal
-  verification fails closed. Windows is not supported in this release.
+- A signed-in Codex CLI or Claude Code CLI.
+- macOS for the full isolated proposal-verifier path. On other systems, start
+  with read-only packets; Windows is not supported in this release.
 
-Install and sign in to one control CLI using its official instructions:
+Install and sign in using the official guides:
 
 - [Codex CLI setup and commands](https://learn.chatgpt.com/docs/developer-commands.md?surface=cli),
   then run `codex login`.
 - [Claude Code setup](https://docs.anthropic.com/en/docs/claude-code/getting-started),
   then run `claude` and complete its sign-in flow.
 
-The `doctor` command below detects whether the executable is present. It does
-not inspect your account or credentials.
-
-## Install and check the safe default
+## Install
 
 ```bash
 git clone https://github.com/LowryDaniel/ojw-swarm-community.git ojw-swarm
@@ -34,60 +28,42 @@ source .venv/bin/activate
 python3 -m scripts.community doctor --human
 ```
 
-You should see that OJW is **OFF**. Stop here if you want to continue using
-Codex or Claude Code normally; OJW has made no change to either CLI.
+`doctor` checks the local tools OJW can use. It does not make a provider call.
 
-## Try one read-only OJW packet
+## Run your first OJW task
+
+The included example is a bounded read-only task. It shows the basic OJW
+cycle—lead, worker evidence, verification, and final result—without editing
+your project.
 
 ```bash
-# Enables OJW only inside this cloned checkout.
-python3 -m scripts.community mode on
-
-# This bundled packet reads README.md and must not modify the project.
 python3 -m scripts.community dispatch \
   --cwd "$PWD" \
   --operation read \
   --wait 1200 \
   --packet examples/first-read-packet.json
-
-# Go back to ordinary native use whenever you want.
-python3 -m scripts.community mode off
 ```
 
-The selected signed-in CLI performs the OJW task, so this use is subject to
-that account's normal plan, quota, and usage rules. If it reports a quota or
-rate limit, OJW records the temporary failure and uses the other signed-in
-control CLI when one is available. It never substitutes an API key or starts
-metered billing.
+To use OJW on your own project, copy the example packet, describe the goal,
+and set `--cwd` to that project. Use `read` for research or diagnosis and
+`propose-write` when you want an isolated change proposal reviewed before the
+lead applies it.
 
-## Optional free-key advisory setup
+## More models when they help
 
-You do not need an API key to use OJW. Optional keys can contribute only to
-explicitly permitted advisory research, review, or draft work; they can never
-be the controller, coding worker, verifier, judge, or jury.
+If both Codex and Claude Code are signed in, OJW can use them for different
+roles and continue through the other CLI if one reaches a quota or rate limit.
+It keeps simple tasks direct and adds workers or parallel branches only when
+they add coverage, speed, or a genuinely independent review.
+
+Optional supported API gateways can contribute advisory research and review.
+To see the available options and the recommended seats:
 
 ```bash
-# Shows reviewed provider links and local key status. It makes no provider call.
 python3 -m scripts.community onboarding --human
-
-# Shows a recommendation; it does not enable or reroute anything.
 python3 -m scripts.community seats --human
 ```
 
-To add a reviewed optional key, copy `config/.env.example` to `config/.env`,
-add only a key you intend to use, and leave that file uncommitted. Check the
-provider's current plan and make sure the account has no payment method or
-paid fallback. Then make the required local confirmation, for example:
-
-```bash
-python3 -m scripts.community attest groq --confirm-no-payment-method
-```
-
-The confirmation expires, does not inspect billing, and does not grant a
-control-plane role. The JSON form of `onboarding` lists the current reviewed
-provider signup URLs and declared allowances; plans can change, so treat those
-as a prompt to verify the provider's own terms.
-
-For comparisons between standard use and OJW, follow the matched-task process
-in [README.md](README.md#optional-ab-evidence-capture). It is a separate local
-switch and does not log ordinary CLI usage.
+See [docs/PROVIDER_SUPPORT.md](docs/PROVIDER_SUPPORT.md) for the supported
+provider list and [docs/COORDINATION_CONTRACT.md](docs/COORDINATION_CONTRACT.md)
+for the orchestration model.

@@ -1,26 +1,21 @@
 #!/usr/bin/env python3
-"""Safe, local entry point for a community OJW checkout.
+"""Always-ready, checkout-local entry point for community OJW work.
 
-The release wrapper deliberately keeps OJW opt-in.  It stores its switches,
-task state, provider observations, and comparison records below this checkout
-instead of using an installed ~/.codex/ojw runtime.  It does not configure
-or invoke a provider until the user explicitly enables OJW and dispatches a
-packet.  Comparison capture is an independent local switch and defaults off.
+OJW coordinates the signed-in Codex and Claude Code CLIs without modifying an
+installed ~/.codex/ojw runtime. It dispatches explicit task packets through
+the checkout-local runtime and preserves the v3 review boundaries.
 """
 
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import os
 import platform
-import re
 import shutil
 import subprocess
 import sys
 import tempfile
-import uuid
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
@@ -37,17 +32,9 @@ except ImportError:  # direct script execution
 
 
 ROOT = Path(__file__).resolve().parents[1]
-MODE_ENVIRONMENT = "OJW_COMMUNITY_MODE"
 RUNTIME_ENVIRONMENT = "OJW_COMMUNITY_RUNTIME_DIR"
-VALID_MODES = frozenset({"on", "off"})
-COMPARISON_FILENAME = "community-comparison.json"
 ATTESTATION_FILENAME = "provider-attestations.local.json"
-COMPARISON_LABEL = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$")
 REFUSAL_GUIDANCE: dict[str, tuple[str, str]] = {
-    "community_mode_off": (
-        "OJW is off, so this wrapper did not dispatch a task.",
-        "Run python3 -m scripts.community mode on to opt in.",
-    ),
     "no_supported_control_cli_found": (
         "No supported Codex or Claude CLI is available for an OJW control-plane task.",
         "Install and sign in to one CLI, then run python3 -m scripts.community doctor --human.",
@@ -93,13 +80,6 @@ def refusal_payload(reason: str) -> dict[str, str]:
     }
 
 
-def _mode_label(report: Mapping[str, Any]) -> str:
-    mode = report.get("mode")
-    if isinstance(mode, Mapping) and mode.get("mode") == "on":
-        return "ON"
-    return "OFF"
-
-
 def _string_list(value: object) -> list[str]:
     if not isinstance(value, list):
         return []
@@ -118,7 +98,7 @@ def _render_human_doctor(report: Mapping[str, Any]) -> str:
 
     lines = [
         "OJW community readiness",
-        f"Safe default: OJW is {_mode_label(report)}. Normal Codex and Claude use is unchanged.",
+        "OJW is ready to coordinate work through this checkout.",
     ]
     if found:
         lines.append(f"Control CLI found: {', '.join(found)}.")
@@ -137,8 +117,7 @@ def _render_human_doctor(report: Mapping[str, Any]) -> str:
         )
     lines.extend(
         [
-            "Optional API keys are not required and can never become control-plane seats.",
-            "Next: run `python3 -m scripts.community mode on` only when you want OJW for an explicit packet.",
+            "Next: dispatch a task packet with `python3 -m scripts.community dispatch`.",
         ]
     )
     return "\n".join(lines)
@@ -258,377 +237,6 @@ def runtime_root(
     if _is_within(candidate, Path.home() / ".codex"):
         raise CommunityError("community_runtime_must_not_use_installed_codex_runtime")
     return candidate
-
-
-def _mode_path(root: Path, environment: Mapping[str, str] | None = None) -> Path:
-    return runtime_root(root, environment) / "community-mode.json"
-
-
-def _read_mode(path: Path) -> str | None:
-    try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return None
-    mode = payload.get("mode") if isinstance(payload, dict) else None
-    return mode if isinstance(mode, str) and mode in VALID_MODES else None
-
-
-def mode_state(
-    root: Path,
-    environment: Mapping[str, str] | None = None,
-) -> dict[str, str]:
-    env = os.environ if environment is None else environment
-    override = env.get(MODE_ENVIRONMENT)
-    if override is not None:
-        if override not in VALID_MODES:
-            raise CommunityError("invalid_OJW_COMMUNITY_MODE")
-        return {"mode": override, "source": "environment"}
-    persisted = _read_mode(_mode_path(root, env))
-    if persisted is not None:
-        return {"mode": persisted, "source": "local_state"}
-    return {"mode": "off", "source": "safe_default"}
-
-
-def set_mode(
-    root: Path,
-    mode: str,
-    environment: Mapping[str, str] | None = None,
-) -> dict[str, str]:
-    if mode not in VALID_MODES:
-        raise CommunityError("invalid_mode")
-    path = _mode_path(root, environment)
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    fd, temporary_name = tempfile.mkstemp(prefix=".community-mode.", dir=path.parent)
-    temporary = Path(temporary_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump({"schema_version": 1, "mode": mode}, handle, indent=2, sort_keys=True)
-            handle.write("\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.chmod(temporary, 0o600)
-        os.replace(temporary, path)
-    finally:
-        temporary.unlink(missing_ok=True)
-    return {"mode": mode, "source": "local_state"}
-
-
-def _comparison_path(root: Path, environment: Mapping[str, str] | None = None) -> Path:
-    return runtime_root(root, environment) / COMPARISON_FILENAME
-
-
-def _comparison_label(value: str | None, field: str) -> str:
-    if not isinstance(value, str) or COMPARISON_LABEL.fullmatch(value) is None:
-        raise CommunityError(f"invalid_{field}")
-    return value
-
-
-def _read_comparison(path: Path) -> dict[str, Any] | None:
-    try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return None
-    if not isinstance(payload, dict) or not isinstance(payload.get("enabled"), bool):
-        return None
-    session = payload.get("session")
-    if session is not None and not isinstance(session, dict):
-        return None
-    return {
-        "schema_version": 1,
-        "enabled": payload["enabled"],
-        "session": session,
-    }
-
-
-def _write_comparison(path: Path, payload: Mapping[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    fd, temporary_name = tempfile.mkstemp(prefix=".community-comparison.", dir=path.parent)
-    temporary = Path(temporary_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(payload, handle, indent=2, sort_keys=True)
-            handle.write("\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.chmod(temporary, 0o600)
-        os.replace(temporary, path)
-    finally:
-        temporary.unlink(missing_ok=True)
-
-
-def comparison_state(
-    root: Path,
-    environment: Mapping[str, str] | None = None,
-) -> dict[str, Any]:
-    stored = _read_comparison(_comparison_path(root, environment))
-    if stored is None:
-        return {"enabled": False, "source": "safe_default", "session": None}
-    return {
-        "enabled": stored["enabled"],
-        "source": "local_state",
-        "session": stored["session"],
-    }
-
-
-def set_comparison(
-    root: Path,
-    value: str,
-    *,
-    case_id: str | None = None,
-    rubric_id: str | None = None,
-    environment: Mapping[str, str] | None = None,
-) -> dict[str, Any]:
-    if value not in VALID_MODES:
-        raise CommunityError("invalid_comparison_mode")
-    path = _comparison_path(root, environment)
-    existing = _read_comparison(path)
-    if value == "off":
-        if existing is None:
-            return {"enabled": False, "source": "safe_default", "session": None}
-        existing["enabled"] = False
-        _write_comparison(path, existing)
-        return comparison_state(root, environment)
-
-    timestamp = datetime.now(UTC).replace(microsecond=0).isoformat()
-    session = {
-        "session_id": f"comparison-{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:8]}",
-        "case_id": _comparison_label(case_id, "case_id"),
-        "rubric_id": _comparison_label(rubric_id, "rubric_id"),
-        "started_at": timestamp,
-        "standard_record": None,
-        "ojw_record": None,
-        "pending_ojw_tasks": [],
-    }
-    _write_comparison(path, {"schema_version": 1, "enabled": True, "session": session})
-    return comparison_state(root, environment)
-
-
-def _experiment_module() -> Any:
-    try:
-        from . import experiment
-    except ImportError:
-        import experiment
-
-    return experiment
-
-
-def _active_comparison(
-    root: Path,
-    environment: Mapping[str, str] | None = None,
-) -> tuple[Path, dict[str, Any], dict[str, Any]]:
-    path = _comparison_path(root, environment)
-    stored = _read_comparison(path)
-    if stored is None:
-        raise CommunityError("comparison_session_missing")
-    session = stored.get("session")
-    if not isinstance(session, dict):
-        raise CommunityError("invalid_comparison_session")
-    for field in ("session_id", "case_id", "rubric_id"):
-        _comparison_label(session.get(field), field)
-    if stored.get("enabled") is not True:
-        raise CommunityError("comparison_mode_off")
-    return path, stored, session
-
-
-def _saved_comparison(
-    root: Path,
-    environment: Mapping[str, str] | None = None,
-) -> tuple[Path, dict[str, Any], dict[str, Any]]:
-    path = _comparison_path(root, environment)
-    stored = _read_comparison(path)
-    if stored is None:
-        raise CommunityError("comparison_session_missing")
-    session = stored.get("session")
-    if not isinstance(session, dict):
-        raise CommunityError("invalid_comparison_session")
-    for field in ("session_id", "case_id", "rubric_id"):
-        _comparison_label(session.get(field), field)
-    return path, stored, session
-
-
-def _comparison_directory(
-    root: Path,
-    session: Mapping[str, Any],
-    environment: Mapping[str, str] | None = None,
-) -> Path:
-    return runtime_root(root, environment) / "experiments" / _comparison_label(
-        session.get("session_id"),
-        "session_id",
-    )
-
-
-def _read_evidence(path: Path) -> dict[str, Any]:
-    try:
-        payload = json.loads(path.expanduser().resolve().read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        raise CommunityError("invalid_comparison_evidence") from exc
-    if not isinstance(payload, dict):
-        raise CommunityError("comparison_evidence_must_be_object")
-    return payload
-
-
-def _evidence_digest(path: Path) -> str:
-    try:
-        return hashlib.sha256(path.expanduser().resolve().read_bytes()).hexdigest()
-    except OSError as exc:
-        raise CommunityError("comparison_evidence_unreadable") from exc
-
-
-def capture_standard_comparison(
-    root: Path,
-    *,
-    source_path: Path,
-    cost_usd: float | None = None,
-    environment: Mapping[str, str] | None = None,
-) -> dict[str, str]:
-    """Store one explicit native baseline for the active local comparison."""
-
-    path, stored, session = _active_comparison(root, environment)
-    experiment = _experiment_module()
-    try:
-        record = experiment.standard_record(
-            _read_evidence(source_path),
-            source_digest=_evidence_digest(source_path),
-            case_id=_comparison_label(session.get("case_id"), "case_id"),
-            rubric_id=_comparison_label(session.get("rubric_id"), "rubric_id"),
-            cost_usd=cost_usd,
-        )
-    except experiment.ExperimentError as exc:
-        raise CommunityError(str(exc)) from exc
-    destination = experiment.write_record(
-        record,
-        _comparison_directory(root, session, environment),
-        "standard",
-    )
-    session["standard_record"] = str(destination)
-    stored["session"] = session
-    _write_comparison(path, stored)
-    return {"record": str(destination), "mode": "standard"}
-
-
-def _comparison_record_path(
-    root: Path,
-    session: Mapping[str, Any],
-    value: object,
-    environment: Mapping[str, str] | None = None,
-) -> Path:
-    if not isinstance(value, str) or not value:
-        raise CommunityError("comparison_inputs_incomplete")
-    candidate = Path(value).expanduser().resolve()
-    if not _is_within(candidate, _comparison_directory(root, session, environment)):
-        raise CommunityError("comparison_record_outside_local_session")
-    return candidate
-
-
-def capture_ojw_comparison(
-    root: Path,
-    *,
-    task_id: str,
-    accuracy_score: float | None = None,
-    cost_usd: float | None = None,
-    environment: Mapping[str, str] | None = None,
-) -> dict[str, str]:
-    """Store one completed local OJW task for the active comparison session."""
-
-    task_id = _comparison_label(task_id, "task_id")
-    path, stored, session = _active_comparison(root, environment)
-    task_directory = runtime_root(root, environment) / "tasks" / task_id
-    result_path = task_directory / "result.json"
-    manifest_path = task_directory / "manifest.json"
-    experiment = _experiment_module()
-    try:
-        record = experiment.ojw_record(
-            _read_evidence(result_path),
-            _read_evidence(manifest_path),
-            result_digest=_evidence_digest(result_path),
-            manifest_digest=_evidence_digest(manifest_path),
-            case_id=_comparison_label(session.get("case_id"), "case_id"),
-            rubric_id=_comparison_label(session.get("rubric_id"), "rubric_id"),
-            accuracy_score=accuracy_score,
-            cost_usd=cost_usd,
-        )
-    except experiment.ExperimentError as exc:
-        raise CommunityError(str(exc)) from exc
-    destination = experiment.write_record(
-        record,
-        _comparison_directory(root, session, environment),
-        "ojw",
-    )
-    session["ojw_record"] = str(destination)
-    pending = session.get("pending_ojw_tasks")
-    if isinstance(pending, list):
-        session["pending_ojw_tasks"] = [item for item in pending if item != task_id]
-    stored["session"] = session
-    _write_comparison(path, stored)
-    return {"record": str(destination), "mode": "ojw", "task_id": task_id}
-
-
-def comparison_report(
-    root: Path,
-    *,
-    environment: Mapping[str, str] | None = None,
-) -> dict[str, str]:
-    """Write a comparison from the current session even after capture is disabled."""
-
-    _, _, session = _saved_comparison(root, environment)
-    standard_path = _comparison_record_path(
-        root,
-        session,
-        session.get("standard_record"),
-        environment,
-    )
-    ojw_path = _comparison_record_path(
-        root,
-        session,
-        session.get("ojw_record"),
-        environment,
-    )
-    experiment = _experiment_module()
-    try:
-        comparison = experiment.compare_records(
-            _read_evidence(standard_path),
-            _read_evidence(ojw_path),
-        )
-    except experiment.ExperimentError as exc:
-        raise CommunityError(str(exc)) from exc
-    directory = _comparison_directory(root, session, environment)
-    json_path = experiment.write_record(comparison, directory, "comparison")
-    markdown_path = directory / "comparison.md"
-    experiment.write_text(markdown_path, experiment.comparison_markdown(comparison))
-    return {"comparison": str(json_path), "markdown": str(markdown_path)}
-
-
-def refresh_comparison(
-    root: Path,
-    *,
-    environment: Mapping[str, str] | None = None,
-) -> dict[str, list[str]]:
-    """Collect a previously dispatched OJW task once its local result exists."""
-
-    _, _, session = _active_comparison(root, environment)
-    pending = session.get("pending_ojw_tasks")
-    pending = pending if isinstance(pending, list) else []
-    captured: list[str] = []
-    for value in pending:
-        if not isinstance(value, str):
-            continue
-        current = comparison_state(root, environment)
-        current_session = current.get("session")
-        if not isinstance(current_session, dict) or isinstance(current_session.get("ojw_record"), str):
-            break
-        task_id = _comparison_label(value, "task_id")
-        task_directory = runtime_root(root, environment) / "tasks" / task_id
-        if not (task_directory / "result.json").is_file() or not (task_directory / "manifest.json").is_file():
-            continue
-        capture_ojw_comparison(root, task_id=task_id, environment=environment)
-        captured.append(task_id)
-    final = comparison_state(root, environment)
-    final_session = final.get("session")
-    final_pending = final_session.get("pending_ojw_tasks") if isinstance(final_session, dict) else []
-    return {
-        "captured_task_ids": captured,
-        "pending_task_ids": final_pending if isinstance(final_pending, list) else [],
-    }
 
 
 def _policy(root: Path) -> dict[str, Any]:
@@ -816,8 +424,6 @@ def doctor_report(
     return {
         "schema_version": 1,
         "network_calls": False,
-        "mode": mode_state(root, env),
-        "comparison": comparison_state(root, env),
         "runtime_root": str(runtime_root(root, env)),
         "installed_codex_runtime_isolated": True,
         "python": {"version": list(sys.version_info[:3]), "minimum_supported": [3, 10]},
@@ -861,7 +467,6 @@ def onboarding_report(
     gateway = ProviderGateway(registry, runtime_root=runtime_root(root, env))
     report = onboarding_guidance(gateway)
     report["network_calls"] = False
-    report["mode"] = mode_state(root, env)
     report["trust_boundary"] = (
         "A discovered key remains disabled and advisory-only; it cannot become a controller, "
         "worker, verifier, judge, or jury seat."
@@ -882,65 +487,11 @@ def seat_report(
     ).plan()
     plan["recommendation_only"] = True
     plan["network_calls"] = False
-    plan["mode"] = mode_state(root, env)
     plan["trust_boundary"] = (
         "This is a local recommendation. It does not rewrite configuration, enable a provider, "
         "or change a control-plane seat."
     )
     return plan
-
-
-def _task_id_from_output(value: object) -> str | None:
-    if not isinstance(value, str):
-        return None
-    decoder = json.JSONDecoder()
-    task_id: str | None = None
-    for index, character in enumerate(value):
-        if character != "{":
-            continue
-        try:
-            payload, _ = decoder.raw_decode(value[index:])
-        except json.JSONDecodeError:
-            continue
-        if isinstance(payload, dict) and isinstance(payload.get("task_id"), str):
-            task_id = payload["task_id"]
-    return task_id
-
-
-def _queue_comparison_task(
-    root: Path,
-    task_id: str,
-    environment: Mapping[str, str] | None = None,
-) -> None:
-    path, stored, session = _active_comparison(root, environment)
-    pending = session.get("pending_ojw_tasks")
-    pending = pending if isinstance(pending, list) else []
-    if task_id not in pending:
-        pending.append(task_id)
-    session["pending_ojw_tasks"] = pending
-    stored["session"] = session
-    _write_comparison(path, stored)
-
-
-def _observe_comparison_task(
-    root: Path,
-    task_id: str | None,
-    environment: Mapping[str, str] | None = None,
-) -> dict[str, str] | None:
-    if task_id is None or comparison_state(root, environment)["enabled"] is not True:
-        return None
-    try:
-        _, _, session = _active_comparison(root, environment)
-        if isinstance(session.get("ojw_record"), str):
-            return {"status": "not_captured", "reason": "comparison_ojw_record_already_exists"}
-        task_directory = runtime_root(root, environment) / "tasks" / _comparison_label(task_id, "task_id")
-        if not (task_directory / "result.json").is_file() or not (task_directory / "manifest.json").is_file():
-            _queue_comparison_task(root, task_id, environment)
-            return {"status": "pending", "task_id": task_id}
-        captured = capture_ojw_comparison(root, task_id=task_id, environment=environment)
-        return {"status": "captured", **captured}
-    except CommunityError as exc:
-        return {"status": "not_captured", "reason": str(exc)}
 
 
 def _replay_process_output(result: Any) -> str:
@@ -965,14 +516,10 @@ def dispatch(
     runner: Any = subprocess.run,
     which: Any = shutil.which,
 ) -> int:
-    """Run an explicit packet only while the community switch is enabled."""
+    """Run an explicit packet through the checkout-local OJW runtime."""
 
     env = os.environ if environment is None else environment
     root = resolve_root(root)
-    state = mode_state(root, env)
-    if state["mode"] != "on":
-        print(_json(refusal_payload("community_mode_off")))
-        return 3
     if operation not in {"auto", "read", "propose-write"}:
         raise CommunityError("invalid_operation")
     if wait < 0 or wait > 3600:
@@ -1007,10 +554,7 @@ def dispatch(
         shell=False,
         check=False,
     )
-    output = _replay_process_output(result)
-    capture = _observe_comparison_task(root, _task_id_from_output(output), env)
-    if capture is not None:
-        print(_json({"comparison_capture": capture}))
+    _replay_process_output(result)
     return int(result.returncode)
 
 
@@ -1028,8 +572,6 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--root", type=Path, default=ROOT, help="community OJW checkout")
     commands = parser.add_subparsers(dest="command", required=True)
 
-    mode_parser = commands.add_parser("mode", help="inspect or change the local OJW opt-in switch")
-    mode_parser.add_argument("value", choices=("status", "on", "off"))
     doctor_parser = commands.add_parser(
         "doctor", help="inspect prerequisites without provider calls"
     )
@@ -1051,20 +593,6 @@ def main(argv: list[str] | None = None) -> int:
     attest_parser.add_argument("provider")
     attest_parser.add_argument("--confirm-no-payment-method", action="store_true")
     attest_parser.add_argument("--valid-days", type=int, default=30)
-    compare_parser = commands.add_parser(
-        "compare",
-        help="turn local A/B evidence capture on or off, then record or report a matched pair",
-    )
-    compare_parser.add_argument(
-        "action",
-        choices=("status", "on", "off", "native", "ojw", "refresh", "report"),
-    )
-    compare_parser.add_argument("--case-id")
-    compare_parser.add_argument("--rubric-id")
-    compare_parser.add_argument("--input", type=Path, help="standard CLI evidence JSON for native capture")
-    compare_parser.add_argument("--task-id", help="completed local OJW task for OJW capture")
-    compare_parser.add_argument("--accuracy-score", type=float)
-    compare_parser.add_argument("--cost-usd", type=float)
     dispatch_parser = commands.add_parser("dispatch", help="dispatch one explicit OJW packet")
     dispatch_parser.add_argument("--cwd", type=Path, required=True, help="target project for the packet")
     dispatch_parser.add_argument("--packet", type=Path, help="JSON task packet; stdin when omitted")
@@ -1077,10 +605,6 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         root = resolve_root(args.root)
-        if args.command == "mode":
-            state = mode_state(root) if args.value == "status" else set_mode(root, args.value)
-            print(_json({"schema_version": 1, **state, "runtime_root": str(runtime_root(root))}))
-            return 0
         if args.command == "doctor":
             report = doctor_report(root)
             print(render_human_report("doctor", report) if args.human else _json(report))
@@ -1105,58 +629,6 @@ def main(argv: list[str] | None = None) -> int:
                 )
             )
             return 0
-        if args.command == "compare":
-            if args.action == "status":
-                print(_json(comparison_state(root)))
-                return 0
-            if args.action == "on":
-                print(
-                    _json(
-                        set_comparison(
-                            root,
-                            "on",
-                            case_id=args.case_id,
-                            rubric_id=args.rubric_id,
-                        )
-                    )
-                )
-                return 0
-            if args.action == "off":
-                print(_json(set_comparison(root, "off")))
-                return 0
-            if args.action == "native":
-                if args.input is None:
-                    raise CommunityError("comparison_native_input_required")
-                print(
-                    _json(
-                        capture_standard_comparison(
-                            root,
-                            source_path=args.input,
-                            cost_usd=args.cost_usd,
-                        )
-                    )
-                )
-                return 0
-            if args.action == "ojw":
-                if args.task_id is None:
-                    raise CommunityError("comparison_ojw_task_id_required")
-                print(
-                    _json(
-                        capture_ojw_comparison(
-                            root,
-                            task_id=args.task_id,
-                            accuracy_score=args.accuracy_score,
-                            cost_usd=args.cost_usd,
-                        )
-                    )
-                )
-                return 0
-            if args.action == "refresh":
-                print(_json(refresh_comparison(root)))
-                return 0
-            if args.action == "report":
-                print(_json(comparison_report(root)))
-                return 0
         if args.command == "dispatch":
             return dispatch(
                 root,
