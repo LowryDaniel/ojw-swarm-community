@@ -365,6 +365,58 @@ def test_doctor_never_reports_or_uses_a_supplied_api_key(tmp_path: Path) -> None
     assert "not-for-output" not in str(report)
 
 
+def test_human_doctor_output_explains_the_safe_default_and_next_step(tmp_path: Path) -> None:
+    report = community.doctor_report(
+        ROOT,
+        environment=_environment(tmp_path),
+        which=lambda command: None,
+    )
+
+    rendered = community.render_human_report("doctor", report)
+
+    assert "OJW community readiness" in rendered
+    assert "Safe default: OJW is OFF" in rendered
+    assert "No Codex or Claude CLI was found" in rendered
+    assert "Install and sign in to one CLI" in rendered
+
+
+def test_refusal_payload_explains_how_to_enable_ojw() -> None:
+    refusal = community.refusal_payload("community_mode_off")
+
+    assert refusal["reason"] == "community_mode_off"
+    assert "off" in refusal["message"].lower()
+    assert refusal["next"] == "Run python3 -m scripts.community mode on to opt in."
+
+
+def test_cli_exposes_human_doctor_output(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv(community.RUNTIME_ENVIRONMENT, str(tmp_path / "runtime"))
+
+    assert community.main(["--root", str(ROOT), "doctor", "--human"]) == 0
+
+    output = capsys.readouterr().out
+    assert "OJW community readiness" in output
+    assert "Safe default: OJW is OFF" in output
+    assert '"schema_version"' not in output
+
+
+def test_human_onboarding_lists_reviewed_provider_signup_links() -> None:
+    rendered = community.render_human_report(
+        "onboarding",
+        {
+            "credential_detected_provider_ids": [],
+            "ready_provider_ids": [],
+            "providers": [{"id": "groq", "signup_url": "https://console.groq.com/authenticate"}],
+        },
+    )
+
+    assert "Reviewed provider sign-up pages" in rendered
+    assert "groq: https://console.groq.com/authenticate" in rendered
+
+
 def test_onboarding_is_noninvoking_and_uses_the_release_local_runtime(tmp_path: Path) -> None:
     report = community.onboarding_report(ROOT, environment=_environment(tmp_path))
 

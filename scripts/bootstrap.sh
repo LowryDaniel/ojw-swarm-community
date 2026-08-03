@@ -26,4 +26,5 @@ if [ ! -f "config/.env" ] && [ -f "config/.env.example" ]; then
 fi
 
 echo "Bootstrap complete."
-echo "Next: source .venv/bin/activate && run python3 -m scripts.community doctor"
+echo "Next: source .venv/bin/activate && run python3 -m scripts.community doctor --human"
+echo "For the complete first-run guide, see QUICKSTART.md."

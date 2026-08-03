@@ -9,11 +9,14 @@ providers by itself.
 The safe default is ordinary native use. OJW starts disabled and must be
 enabled explicitly in this checkout.
 
+New here? Follow the step-by-step [community quick start](QUICKSTART.md).
+
 ## What you need
 
 - Python 3.10 or newer.
-- A signed-in Codex CLI or Claude Code CLI for control-plane work. Follow the
-  provider's official installation and sign-in instructions.
+- A signed-in [Codex CLI](https://learn.chatgpt.com/docs/developer-commands.md?surface=cli)
+  or [Claude Code CLI](https://docs.anthropic.com/en/docs/claude-code/getting-started)
+  for control-plane work. API keys are not needed for this.
 - macOS for the full isolated proposal-verifier path. On other platforms,
   proposal verification fails closed; read-only work remains the supported
   starting point. Windows is not supported in this release.
@@ -30,7 +33,7 @@ bash scripts/bootstrap.sh
 source .venv/bin/activate
 
 # No network or provider call. Shows prerequisites and the safe default.
-python3 -m scripts.community doctor
+python3 -m scripts.community doctor --human
 python3 -m scripts.community mode status
 ~~~
 
@@ -99,7 +102,7 @@ setting for you. See Anthropic's
 Run this command to see reviewed advisory-provider signup guidance:
 
 ~~~bash
-python3 -m scripts.community onboarding
+python3 -m scripts.community onboarding --human
 ~~~
 
 It does not call a provider, print a credential, spend money, or promise that
@@ -152,7 +155,7 @@ research, review, or draft evidence.
 The stack planner is deliberately recommendation-only:
 
 ~~~bash
-python3 -m scripts.community seats
+python3 -m scripts.community seats --human
 ~~~
 
 It reads the declared trust rules and any local capability benchmark ledger,
@@ -253,8 +256,8 @@ advisory-provider request, even if a free key is configured.
 
 ~~~bash
 python3 -m pytest -q
-python3 -m ruff check scripts tests
-python3 -m scripts.community doctor
+python3 -m ruff check .
+python3 -m scripts.community doctor --human
 ~~~
 
 See CONTRIBUTING.md for contribution boundaries and docs/RELEASE_CHECKLIST.md

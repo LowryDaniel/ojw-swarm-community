@@ -43,6 +43,28 @@ VALID_MODES = frozenset({"on", "off"})
 COMPARISON_FILENAME = "community-comparison.json"
 ATTESTATION_FILENAME = "provider-attestations.local.json"
 COMPARISON_LABEL = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$")
+REFUSAL_GUIDANCE: dict[str, tuple[str, str]] = {
+    "community_mode_off": (
+        "OJW is off, so this wrapper did not dispatch a task.",
+        "Run python3 -m scripts.community mode on to opt in.",
+    ),
+    "no_supported_control_cli_found": (
+        "No supported Codex or Claude CLI is available for an OJW control-plane task.",
+        "Install and sign in to one CLI, then run python3 -m scripts.community doctor --human.",
+    ),
+    "not_an_ojw_checkout": (
+        "This command was not run from a valid OJW community checkout.",
+        "Run it from the cloned repository, or pass --root PATH_TO_OJW.",
+    ),
+    "no_payment_method_confirmation_required": (
+        "OJW needs your explicit confirmation before it can use an optional advisory key.",
+        "Verify the account has no payment method, then add --confirm-no-payment-method.",
+    ),
+    "provider_not_reviewed_advisory_gateway": (
+        "That provider is not a reviewed advisory gateway in this release.",
+        "Run python3 -m scripts.community onboarding --human to see supported options.",
+    ),
+}
 
 
 class CommunityError(RuntimeError):
@@ -51,6 +73,158 @@ class CommunityError(RuntimeError):
 
 def _json(payload: Mapping[str, Any]) -> str:
     return json.dumps(payload, indent=2, sort_keys=True)
+
+
+def refusal_payload(reason: str) -> dict[str, str]:
+    """Return a stable refusal code with a user-correctable explanation."""
+
+    message, next_step = REFUSAL_GUIDANCE.get(
+        reason,
+        (
+            f"OJW stopped safely: {reason.replace('_', ' ')}.",
+            "Run python3 -m scripts.community doctor --human, then see QUICKSTART.md.",
+        ),
+    )
+    return {
+        "status": "refused",
+        "reason": reason,
+        "message": message,
+        "next": next_step,
+    }
+
+
+def _mode_label(report: Mapping[str, Any]) -> str:
+    mode = report.get("mode")
+    if isinstance(mode, Mapping) and mode.get("mode") == "on":
+        return "ON"
+    return "OFF"
+
+
+def _string_list(value: object) -> list[str]:
+    if not isinstance(value, list):
+        return []
+    return [item for item in value if isinstance(item, str)]
+
+
+def _render_human_doctor(report: Mapping[str, Any]) -> str:
+    control_profiles = report.get("control_profiles")
+    control_profiles = control_profiles if isinstance(control_profiles, Mapping) else {}
+    available = control_profiles.get("available")
+    available = available if isinstance(available, Mapping) else {}
+    found = [name.title() for name in ("codex", "claude") if available.get(name) is True]
+    selected = control_profiles.get("automatic_selection")
+    platform_report = report.get("platform")
+    platform_report = platform_report if isinstance(platform_report, Mapping) else {}
+
+    lines = [
+        "OJW community readiness",
+        f"Safe default: OJW is {_mode_label(report)}. Normal Codex and Claude use is unchanged.",
+    ]
+    if found:
+        lines.append(f"Control CLI found: {', '.join(found)}.")
+        if isinstance(selected, str):
+            lines.append(f"Automatic control selection: {selected}.")
+        lines.append("Complete that CLI's sign-in flow before dispatching an OJW task.")
+    else:
+        lines.append("No Codex or Claude CLI was found.")
+        lines.append("Install and sign in to one CLI, then run this command again.")
+    verifier = platform_report.get("isolated_proposal_verifier")
+    if verifier == "available":
+        lines.append("Proposal verifier: available on this macOS checkout.")
+    else:
+        lines.append(
+            "Proposal verifier: read-only packets are supported; proposal verification fails closed here."
+        )
+    lines.extend(
+        [
+            "Optional API keys are not required and can never become control-plane seats.",
+            "Next: run `python3 -m scripts.community mode on` only when you want OJW for an explicit packet.",
+        ]
+    )
+    return "\n".join(lines)
+
+
+def _render_human_onboarding(report: Mapping[str, Any]) -> str:
+    detected = _string_list(report.get("credential_detected_provider_ids"))
+    ready = _string_list(report.get("ready_provider_ids"))
+    providers = report.get("providers")
+    providers = providers if isinstance(providers, list) else []
+    signup_pages: list[str] = []
+    for provider in providers:
+        if not isinstance(provider, Mapping):
+            continue
+        identifier = provider.get("id")
+        signup_url = provider.get("signup_url")
+        if isinstance(identifier, str) and isinstance(signup_url, str):
+            signup_pages.append(f"{identifier}: {signup_url}")
+    lines = [
+        "Optional advisory API setup",
+        "API keys are optional. They never control routing, coding, verification, or judgment.",
+    ]
+    if ready:
+        lines.append(f"Ready advisory providers: {', '.join(ready)}.")
+        lines.append("They are available only for explicitly allowed advisory work.")
+    elif detected:
+        providers = ", ".join(detected)
+        lines.append(
+            f"Detected optional keys for: {providers}. Keys are not shown or sent anywhere."
+        )
+        lines.append("Check each account has no payment method or paid fallback before opting in.")
+        for provider in detected:
+            lines.append(
+                "Then run: "
+                f"`python3 -m scripts.community attest {provider} --confirm-no-payment-method`"
+            )
+    else:
+        lines.append("No optional advisory key was detected. You can skip this setup entirely.")
+        lines.append(
+            "To add one later, copy config/.env.example to config/.env and keep it uncommitted."
+        )
+    if signup_pages:
+        lines.append("Reviewed provider sign-up pages:")
+        lines.extend(f"- {page}" for page in signup_pages)
+    lines.append(
+        "Next: run `python3 -m scripts.community seats --human` for a recommendation only."
+    )
+    return "\n".join(lines)
+
+
+def _render_human_seats(report: Mapping[str, Any]) -> str:
+    seats = report.get("seats")
+    seats = seats if isinstance(seats, Mapping) else {}
+    lines = [
+        "Recommended OJW stack (recommendation only)",
+        "This command does not change configuration, enable a provider, or dispatch work.",
+    ]
+    for name in ("driver", "worker", "judge"):
+        seat = seats.get(name)
+        seat = seat if isinstance(seat, Mapping) else {}
+        provider = seat.get("provider") if isinstance(seat.get("provider"), str) else "none"
+        reason = seat.get("reason") if isinstance(seat.get("reason"), str) else "not selected"
+        lines.append(f"{name.title()}: {provider} ({reason.replace('_', ' ')}).")
+    fanout = seats.get("fanout")
+    fanout = fanout if isinstance(fanout, Mapping) else {}
+    provider = fanout.get("provider") if isinstance(fanout.get("provider"), str) else None
+    if provider is None:
+        lines.append("Advisory fanout: none until a reviewed provider is locally attested.")
+    else:
+        lines.append(f"Advisory fanout: {provider} (advisory work only).")
+    lines.append("Next: start with a read-only packet when OJW is on.")
+    return "\n".join(lines)
+
+
+def render_human_report(command: str, report: Mapping[str, Any]) -> str:
+    """Render the safe inspection commands for people while retaining JSON by default."""
+
+    renderers = {
+        "doctor": _render_human_doctor,
+        "onboarding": _render_human_onboarding,
+        "seats": _render_human_seats,
+    }
+    try:
+        return renderers[command](report)
+    except KeyError as exc:
+        raise ValueError(f"unsupported human report: {command}") from exc
 
 
 def _is_within(candidate: Path, parent: Path) -> bool:
@@ -658,7 +832,10 @@ def doctor_report(
         "control_profiles": {
             "available": available_profiles,
             "automatic_selection": automatic_profile,
-            "note": "Only signed-in Codex or Claude CLIs can control OJW. API keys are advisory-only.",
+            "note": (
+                "Only a signed-in Codex or Claude CLI can control OJW. "
+                "This check detects executables only; API keys are advisory-only."
+            ),
         },
         "provider_policy": {
             "controller": registry.controller,
@@ -794,15 +971,7 @@ def dispatch(
     root = resolve_root(root)
     state = mode_state(root, env)
     if state["mode"] != "on":
-        print(
-            _json(
-                {
-                    "status": "refused",
-                    "reason": "community_mode_off",
-                    "next": "Run python3 -m scripts.community mode on to opt in.",
-                }
-            )
-        )
+        print(_json(refusal_payload("community_mode_off")))
         return 3
     if operation not in {"auto", "read", "propose-write"}:
         raise CommunityError("invalid_operation")
@@ -861,9 +1030,20 @@ def main(argv: list[str] | None = None) -> int:
 
     mode_parser = commands.add_parser("mode", help="inspect or change the local OJW opt-in switch")
     mode_parser.add_argument("value", choices=("status", "on", "off"))
-    commands.add_parser("doctor", help="inspect prerequisites without provider calls")
-    commands.add_parser("onboarding", help="show non-invoking provider guidance")
-    commands.add_parser("seats", help="show a non-mutating provider-stack recommendation")
+    doctor_parser = commands.add_parser(
+        "doctor", help="inspect prerequisites without provider calls"
+    )
+    doctor_parser.add_argument("--human", action="store_true", help="print an easy-to-read summary")
+    onboarding_parser = commands.add_parser(
+        "onboarding", help="show non-invoking provider guidance"
+    )
+    onboarding_parser.add_argument(
+        "--human", action="store_true", help="print an easy-to-read summary"
+    )
+    seats_parser = commands.add_parser(
+        "seats", help="show a non-mutating provider-stack recommendation"
+    )
+    seats_parser.add_argument("--human", action="store_true", help="print an easy-to-read summary")
     attest_parser = commands.add_parser(
         "attest",
         help="locally confirm that one reviewed advisory account has no payment method",
@@ -902,13 +1082,16 @@ def main(argv: list[str] | None = None) -> int:
             print(_json({"schema_version": 1, **state, "runtime_root": str(runtime_root(root))}))
             return 0
         if args.command == "doctor":
-            print(_json(doctor_report(root)))
+            report = doctor_report(root)
+            print(render_human_report("doctor", report) if args.human else _json(report))
             return 0
         if args.command == "onboarding":
-            print(_json(onboarding_report(root)))
+            report = onboarding_report(root)
+            print(render_human_report("onboarding", report) if args.human else _json(report))
             return 0
         if args.command == "seats":
-            print(_json(seat_report(root)))
+            report = seat_report(root)
+            print(render_human_report("seats", report) if args.human else _json(report))
             return 0
         if args.command == "attest":
             print(
@@ -984,7 +1167,7 @@ def main(argv: list[str] | None = None) -> int:
                 profile=args.profile,
             )
     except CommunityError as exc:
-        print(_json({"status": "refused", "reason": str(exc)}))
+        print(_json(refusal_payload(str(exc))))
         return 2
     raise AssertionError(f"unhandled command: {args.command}")
 
