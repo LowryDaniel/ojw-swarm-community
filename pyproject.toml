@@ -1,7 +1,7 @@
 [project]
 name = "ojw-swarm"
 version = "0.1.0"
-description = "Local-first Orchestrator-Judge-Worker multi-LLM agent framework with cost-aware routing and bounded retry loops."
+description = "Always-ready Orchestrator-Judge-Worker coordination for reliable multi-model work."
 readme = "README.md"
 requires-python = ">=3.10"
 license = {text = "MIT"}

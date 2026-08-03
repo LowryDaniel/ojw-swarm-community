@@ -21,7 +21,6 @@ Use the checkout-local community wrapper. It keeps OJW off until explicitly
 enabled and never reuses a global installed runtime:
 
 ```bash
-python3 -m scripts.community mode on
 python3 -m scripts.community dispatch --cwd "$(pwd)" --operation read --wait 1200 --packet examples/first-read-packet.json
 ```
 
